@@ -3,7 +3,7 @@
 //! The bash hook sends the entry it saw last, then the tail of `history` with
 //! `HISTTIMEFORMAT` set to `SEP`. That puts one `SEP` between an entry's
 //! number and its text, which is what tells the next entry from the next line
-//! of a multiline command.
+//! of a multiline command. An entry without a time has `??` there instead.
 
 const SEP: u8 = 0x1e;
 
@@ -13,11 +13,12 @@ struct Entry<'a> {
     text: &'a [u8],
 }
 
-/// The commands that ran since the hook last looked, oldest first.
+/// The commands that ran since the hook last looked, oldest first. `max` is how
+/// many ran, by bash's own count.
 ///
 /// Skips a command that starts with a space, the shell convention for keeping
 /// it out of history, and one that is not UTF-8, which the db cannot hold.
-pub fn new_commands(input: &[u8]) -> Vec<String> {
+pub fn new_commands(input: &[u8], max: usize) -> Vec<String> {
     // The last seen entry is an empty line when history was empty.
     let (last, entries) = match input.strip_prefix(b"\n") {
         Some(rest) => (None, parse(rest)),
@@ -26,7 +27,8 @@ pub fn new_commands(input: &[u8]) -> Vec<String> {
             (entries.next(), entries.collect())
         }
     };
-    entries[first_new(last.as_ref(), &entries)..]
+    let new = &entries[first_new(last.as_ref(), &entries)..];
+    new[first_run(new, max)..]
         .iter()
         .filter_map(|entry| std::str::from_utf8(entry.text).ok())
         .filter(|cmd| !cmd.starts_with(' ') && !cmd.trim().is_empty())
@@ -55,11 +57,32 @@ fn first_new(last: Option<&Entry>, entries: &[Entry]) -> usize {
         .map_or(newest, |i| i + 1)
 }
 
+/// Index of the oldest of the `max` newest entries. Bash does not count a
+/// comment, so neither does this.
+fn first_run(new: &[Entry], max: usize) -> usize {
+    let mut left = max.max(1);
+    for (i, entry) in new.iter().enumerate().rev() {
+        if entry.text.trim_ascii_start().starts_with(b"#") {
+            continue;
+        }
+        if left == 0 {
+            return i + 1;
+        }
+        left -= 1;
+    }
+    0
+}
+
 fn parse(input: &[u8]) -> Vec<Entry<'_>> {
     let mut out: Vec<Entry> = Vec::new();
     // Where the text of the entry being read starts.
     let mut open: Option<(u64, usize)> = None;
-    for (at, _) in input.iter().enumerate().filter(|(_, b)| **b == SEP) {
+    for at in 0..input.len() {
+        let sep = match &input[at..] {
+            [SEP, ..] => 1,
+            [b'?', b'?', ..] => 2,
+            _ => continue,
+        };
         let line = input[..at]
             .iter()
             .rposition(|b| *b == b'\n')
@@ -71,19 +94,26 @@ fn parse(input: &[u8]) -> Vec<Entry<'_>> {
         if let Some((num, start)) = open {
             out.push(Entry {
                 num,
-                text: &input[start..line - 1],
+                text: trim_newlines(&input[start..line]),
             });
         }
-        open = Some((num, at + 1));
+        open = Some((num, at + sep));
     }
     if let Some((num, start)) = open {
         let text = &input[start..];
         out.push(Entry {
             num,
-            text: text.strip_suffix(b"\n").unwrap_or(text),
+            text: trim_newlines(text),
         });
     }
     out
+}
+
+/// A heredoc ends in a newline of its own, which the hook's `$(...)` drops from
+/// the last seen entry.
+fn trim_newlines(text: &[u8]) -> &[u8] {
+    let end = text.iter().rposition(|b| *b != b'\n').map_or(0, |i| i + 1);
+    &text[..end]
 }
 
 /// The number in `  501  `, or `  501* ` for an edited entry.
@@ -107,7 +137,7 @@ mod tests {
         for (num, text) in tail {
             input += &entry(*num, text);
         }
-        new_commands(input.as_bytes())
+        new_commands(input.as_bytes(), 99)
     }
 
     #[test]
@@ -133,8 +163,9 @@ mod tests {
     fn renumbered_entries_are_found_by_text() {
         let tail = [(1, "cd"), (2, "make"), (3, "ls")];
         assert_eq!(new(Some((3, "make")), &tail), ["ls"]);
-        let tail = [(1, "make"), (2, "ls"), (3, "cd")];
-        assert_eq!(new(Some((3, "make")), &tail), ["ls", "cd"]);
+        // The nearest one, when the text is there twice.
+        let tail = [(1, "make"), (2, "old"), (3, "make"), (4, "ls"), (5, "cd")];
+        assert_eq!(new(Some((5, "make")), &tail), ["ls", "cd"]);
     }
 
     #[test]
@@ -152,10 +183,30 @@ mod tests {
     fn hidden_blank_and_undecodable_commands_are_skipped() {
         assert_eq!(new(None, &[(1, " secret"), (2, ""), (3, "ls ")]), ["ls"]);
         assert_eq!(
-            new_commands(b"\n    1  \x1ecat \xff\n    2  \x1els\n"),
+            new_commands(b"\n    1  \x1ecat \xff\n    2  \x1els\n", 99),
             ["ls"]
         );
-        assert!(new_commands(b"").is_empty());
-        assert!(new_commands(b"\n").is_empty());
+        assert!(new_commands(b"", 1).is_empty());
+        assert!(new_commands(b"\n", 1).is_empty());
+    }
+
+    #[test]
+    fn an_escaped_trailing_space_is_kept() {
+        assert_eq!(new(None, &[(1, "cut -d\\ ")]), ["cut -d\\ "]);
+    }
+
+    #[test]
+    fn no_more_entries_than_commands_that_ran() {
+        let input = b"\n    1  \x1eold\n    2  \x1els\n    3  \x1e# note\n    4  \x1ecd\n";
+        assert_eq!(new_commands(input, 2), ["ls", "# note", "cd"]);
+        assert_eq!(new_commands(input, 1), ["# note", "cd"]);
+        // A syntax error is an entry and runs nothing.
+        assert_eq!(new_commands(input, 0), ["# note", "cd"]);
+    }
+
+    #[test]
+    fn an_entry_without_a_time_counts() {
+        let input = b"    1  ??a\n    1  ??a\n    2  \x1els ??\n    3  ??make\n";
+        assert_eq!(new_commands(input, 99), ["ls ??", "make"]);
     }
 }

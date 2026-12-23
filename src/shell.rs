@@ -52,14 +52,22 @@ fi
 
 __padloper_record() {
     local exit=$? cwd=${__padloper_cwd:-$PWD} last=${__padloper_last-}
-    local entry num old count
-    __padloper_cwd=$PWD
+    local entry num old count ran='\#'
+    # History can grow by more than what ran, as in `history -r`, or change
+    # when an entry is edited. So bash's own count of the commands it ran caps
+    # how many entries count as new.
+    ran=${ran@P}
+    local max=$((ran - ${__padloper_ran:-ran}))
+    __padloper_cwd=$PWD __padloper_ran=$ran
+    # Under `set -a` a nested shell would inherit these and skip its own start.
+    export -n __padloper_cwd __padloper_ran
     # The \036 marks where each command starts.
     entry=$(HISTTIMEFORMAT=$'\036' builtin history 1) || return $exit
     # Bash loads the history file after .bashrc, so the first prompt is the
     # first place to see what the file held.
     if [ -z "${__padloper_last+x}" ]; then
         __padloper_last=$entry
+        export -n __padloper_last
         return $exit
     fi
     IFS=' ' read -r num _ <<< "$entry"
@@ -69,6 +77,7 @@ __padloper_record() {
         return $exit
     fi
     __padloper_last=$entry
+    export -n __padloper_last
     # History is empty right after `history -c`.
     if [ -z "$num" ]; then
         return $exit
@@ -81,7 +90,7 @@ __padloper_record() {
     {
         printf '%s\n' "$last"
         HISTTIMEFORMAT=$'\036' builtin history "$count"
-    } 2>/dev/null | padloper add-history --exit "$exit" --cwd "$cwd" 2>/dev/null
+    } 2>/dev/null | padloper add-history --max "$max" --exit "$exit" --cwd "$cwd" 2>/dev/null
     return $exit
 }
 PROMPT_COMMAND="__padloper_record${PROMPT_COMMAND:+;$PROMPT_COMMAND}"

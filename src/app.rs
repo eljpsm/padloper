@@ -34,7 +34,7 @@ fn execute(command: Command) -> anyhow::Result<ExitCode> {
         Command::Search { query } => search(&query.join(" ")),
         Command::List => success(list()),
         Command::Import => success(import()),
-        Command::AddHistory { exit, cwd } => success(add_history(exit, &cwd)),
+        Command::AddHistory { exit, max, cwd } => success(add_history(exit, max, &cwd)),
     }
 }
 
@@ -61,12 +61,13 @@ fn add(exit: i32, cmd: &str) -> anyhow::Result<()> {
     })
 }
 
-/// Record every command bash ran since its last prompt. They share one exit
-/// status and one directory, because bash reports only the last one's.
-fn add_history(exit: i32, cwd: &OsStr) -> anyhow::Result<()> {
+/// Record every command bash ran since its last prompt. They share the last
+/// one's exit status, the only one the hook sees, and the directory the first
+/// one started in.
+fn add_history(exit: i32, max: usize, cwd: &OsStr) -> anyhow::Result<()> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
-    let cmds = entries::new_commands(&input);
+    let cmds = entries::new_commands(&input, max);
     if cmds.is_empty() {
         return Ok(());
     }

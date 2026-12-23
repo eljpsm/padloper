@@ -52,6 +52,10 @@ pub enum Command {
         /// Exit status of the last command.
         #[arg(long, allow_negative_numbers = true)]
         exit: i32,
+        /// How many commands ran. The newest entry counts even at 0, because
+        /// bash does not count a line with a syntax error.
+        #[arg(long)]
+        max: usize,
         /// Directory the commands were run from.
         #[arg(long)]
         cwd: std::ffi::OsString,

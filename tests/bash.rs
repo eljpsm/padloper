@@ -206,3 +206,91 @@ fn a_cancel_does_not_end_a_shell_with_errexit() {
     }
     assert!(bash.run("echo al''ive").contains("alive\r\n"));
 }
+
+// An entry can appear or change without a command. None of these ran here, so
+// what is known about them has to stay.
+#[test]
+fn history_that_did_not_run_is_not_recorded() {
+    let home = Home::new();
+    home.write("histfile", "true old\ntrue older\ntrue x\ntrue y\ntrue z\n");
+    let Some(mut bash) = home.open("bash", "") else {
+        return;
+    };
+    bash.run("true a");
+    // Bash puts the file after the command, so the newest entry is `true z`.
+    bash.run("history -r");
+    assert_eq!(home.commands(), ["true a", "true z"]);
+
+    // What an older hook left behind, in a shell that sources the new one.
+    let upgrade = "unset __padloper_ran; __padloper_last=3; . ./.bashrc";
+    bash.run(upgrade);
+    assert_eq!(home.commands(), ["true a", "true z", upgrade]);
+}
+
+#[test]
+fn an_edit_that_was_dropped_changes_no_older_command() {
+    let home = Home::new();
+    let Some(mut bash) = home.open("bash", "") else {
+        return;
+    };
+    bash.run("mkdir sub; true a");
+    bash.run("false");
+    bash.run("cd sub");
+    bash.run("mkdir sub; true a");
+    let before = home.rows();
+    // Up, type, up again, Enter: this runs `cd sub`, and the edited entry above
+    // it no longer matches what the hook saw last.
+    bash.run("\x10 edited\x10");
+    assert_eq!(home.rows()[..2], [before[0].clone(), before[2].clone()]);
+    assert_eq!(home.rows()[2].cmd, "cd sub");
+    assert_eq!(home.rows().len(), 3);
+}
+
+#[test]
+fn a_paste_after_a_heredoc_is_complete() {
+    let home = Home::new();
+    let Some(mut bash) = home.open("bash", "") else {
+        return;
+    };
+    bash.paste("cat <<X\na\nX");
+    bash.paste("true a\ntrue b\ntrue c");
+    assert_eq!(
+        home.commands(),
+        ["cat <<X\na\nX", "true a", "true b", "true c"]
+    );
+}
+
+#[test]
+fn entries_without_a_time_are_recorded() {
+    for rc in ["histchars=", "history -s 'true from-rc'"] {
+        let home = Home::new();
+        let Some(mut bash) = home.open("bash", rc) else {
+            return;
+        };
+        bash.run("true a");
+        bash.paste("true b\ntrue c");
+        assert_eq!(home.commands(), ["true a", "true b", "true c"], "{rc}");
+    }
+}
+
+#[test]
+fn a_nested_bash_starts_on_its_own_under_allexport() {
+    let home = Home::new();
+    home.write("histfile", "true old\ntrue older\n");
+    let Some(mut bash) = home.open("bash", "") else {
+        return;
+    };
+    bash.run("set -a");
+    bash.run("true a");
+    bash.run("set +a");
+    assert!(!bash.run("env").contains("__padloper"));
+    let before = home.commands();
+    // `marks` is exported too, so the nested prompts count on from here.
+    bash.run("export -n marks");
+    bash.send("bash -i\r");
+    bash.wait("<1>");
+    bash.send("\r");
+    bash.wait("<2>");
+    assert_eq!(home.commands()[..before.len()], before);
+    assert_eq!(home.commands().len(), before.len() + 1);
+}
