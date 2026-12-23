@@ -242,6 +242,18 @@ fn import_reads_plain_zsh_history_for_a_zsh_user() {
     assert!(stdout(&tree.run(&["list"])).contains("printf foo\nbar\n"));
 }
 
+// Bash ends a command at the newline, also after a backslash.
+#[test]
+fn import_reads_a_bash_history_file_as_bash_for_a_zsh_user() {
+    let tree = TempTree::new("import-bash-for-zsh");
+    let histfile = tree.write(".bash_history", "echo C:\\\\\n: > log\npwd\n");
+    let mut cmd = tree.cmd(&["import"]);
+    cmd.env("HISTFILE", &histfile).env("SHELL", "/bin/zsh");
+
+    assert_eq!(stdout(&cmd.output().unwrap()), "imported 3 commands\n");
+    assert!(stdout(&tree.run(&["list"])).contains("echo C:\\\\\n"));
+}
+
 // With no HISTFILE, $SHELL picks the source. Fish is the only shell with a
 // default path padloper will guess.
 #[test]

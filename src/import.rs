@@ -127,7 +127,10 @@ fn read_text(path: &Path, requested: Format) -> anyhow::Result<Vec<Observation>>
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     let format = match requested {
-        Format::Detect => detect_format(&text, shell_name().as_deref() == Some("zsh")),
+        Format::Detect => {
+            let bash_file = path.file_name().is_some_and(|name| name == ".bash_history");
+            detect_format(&text, !bash_file && shell_name().as_deref() == Some("zsh"))
+        }
         format => format,
     };
     // Text that zsh escaped is never valid UTF-8, so valid text has nothing to
@@ -155,29 +158,17 @@ fn unmetafy(bytes: &[u8]) -> Vec<u8> {
 
 /// Guess a format. Fish and timed Bash show on the first non-blank line. Zsh
 /// can switch between plain and extended lines in one file, so one header
-/// anywhere is enough. A file of plain lines has no marker, and `zsh_user`
-/// settles it unless Bash left a trace.
-fn detect_format(text: &str, zsh_user: bool) -> Format {
+/// anywhere is enough. A file of plain lines has no marker, so `plain_zsh`
+/// settles it.
+fn detect_format(text: &str, plain_zsh: bool) -> Format {
     let first = text.lines().map(str::trim).find(|line| !line.is_empty());
     match first {
         Some(line) if line.starts_with("- cmd: ") => Format::Fish,
         Some(line) if timestamp_comment(line).is_some() => Format::Bash,
         Some(_) if text.lines().any(|line| zsh_header(line).is_some()) => Format::Zsh,
-        Some(_) if zsh_user && !bash_wrote(text) => Format::Zsh,
+        Some(_) if plain_zsh => Format::Zsh,
         _ => Format::Bash,
     }
-}
-
-/// Whether a command starts the way no plain Zsh line does: with a Bash
-/// timestamp, or with a colon that has no backslash before it. The later lines
-/// of a multiline command can start with anything.
-fn bash_wrote(text: &str) -> bool {
-    let mut inside = false;
-    text.lines().any(|line| {
-        let found = !inside && (line.starts_with(": ") || timestamp_comment(line).is_some());
-        inside = line.ends_with('\\');
-        found
-    })
 }
 
 fn parse_text(text: &str, format: Format) -> Result<Vec<Observation>, String> {
@@ -419,8 +410,8 @@ mod tests {
 
     #[test]
     fn detects_structured_history_formats() {
-        for zsh_user in [false, true] {
-            let detect = |text| detect_format(text, zsh_user);
+        for plain_zsh in [false, true] {
+            let detect = |text| detect_format(text, plain_zsh);
             assert_eq!(detect("#100\nls\n"), Format::Bash);
             assert_eq!(detect(": 100:0;ls\n"), Format::Zsh);
             assert_eq!(detect("plain\n: 100:0;ls\n"), Format::Zsh);
@@ -428,13 +419,9 @@ mod tests {
             assert_eq!(detect("\n  \n"), Format::Bash);
         }
         // An unmarked line lands on Bash, the only parser that accepts
-        // anything, unless the user runs Zsh.
+        // anything, unless Zsh is the better guess.
         assert_eq!(detect_format("plain\n", false), Format::Bash);
         assert_eq!(detect_format("plain\n", true), Format::Zsh);
-        // Unless Bash wrote it. The lines of one command do not count.
-        assert_eq!(detect_format("ls\n: > log\n", true), Format::Bash);
-        assert_eq!(detect_format("ls\n#100\npwd\n", true), Format::Bash);
-        assert_eq!(detect_format("a\\\n: b\\\n#100\n", true), Format::Zsh);
     }
 
     // "plain" precedes the first timestamp and stands alone; the two lines
@@ -565,7 +552,7 @@ mod tests {
         assert_eq!(commands(&rows), [("echo \u{e0} \u{2013}", 100)]);
 
         std::fs::write(&path, "echo \u{30c6}\u{30b9}\u{30c8}\n").expect("write");
-        let rows = read_text(&path, Format::Bash).expect("read");
+        let rows = read_text(&path, Format::Zsh).expect("read");
         assert_eq!(commands(&rows)[0].0, "echo \u{30c6}\u{30b9}\u{30c8}");
 
         // Bash escapes nothing, also next to a byte that is not UTF-8.
