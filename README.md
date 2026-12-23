@@ -88,12 +88,12 @@ not recorded too:
 
 ## Bash notes
 
-- Bash 4.4 or newer is needed.
+- Before Bash 4.4 a paste records only its last command.
 - With `ignoredups` or `ignoreboth` in `HISTCONTROL`, running the same command
   twice in a row keeps the first result and time.
 - All terminals share one history already. Remove `history -n` and `history -r`
-  from `PROMPT_COMMAND`, or an empty Enter records the last command of another
-  terminal as run here.
+  from `PROMPT_COMMAND`, or a command from another terminal can be recorded as
+  run here, in place of yours.
 - For vi mode, put `set -o vi` above the padloper line. The keys work in insert
   mode.
 
