@@ -18,6 +18,13 @@
         pkgs = nixpkgs.legacyPackages.${system};
         # Single source of truth for name, version, and description.
         cargoToml = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;
+        # The tests skip a shell they cannot find. util-linux has `script`.
+        testInputs = [
+          pkgs.bashInteractive
+          pkgs.zsh
+          pkgs.fish
+          pkgs.util-linux
+        ];
       in
       {
         # Everything `make test` / `make lint` / `make fmt` need.
@@ -31,7 +38,8 @@
             pkgs.gnumake
             pkgs.cargo-llvm-cov
             pkgs.prek
-          ];
+          ]
+          ++ testInputs;
           # rust-analyzer needs the std sources for completion in the deps.
           env.RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
           # cargo-llvm-cov looks for rustup's llvm-tools-preview; point it at
@@ -46,6 +54,8 @@
           version = cargoToml.version;
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
+          nativeCheckInputs = testInputs;
+          env.PADLOPER_REQUIRE_SHELLS = "1";
           meta = {
             description = cargoToml.description;
             license = pkgs.lib.licenses.gpl3Plus;

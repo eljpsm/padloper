@@ -85,6 +85,18 @@ fn data_dir_from(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::Resul
     }
 }
 
+/// Drop the whitespace around a command, but keep a space the command
+/// escapes: `cut -d\ ` without it ends in a line continuation.
+pub(crate) fn trim(cmd: &str) -> &str {
+    let cmd = cmd.trim_start();
+    let end = cmd.trim_end();
+    let backslashes = end.len() - end.trim_end_matches('\\').len();
+    if backslashes % 2 == 1 && cmd[end.len()..].starts_with(' ') {
+        return &cmd[..end.len() + 1];
+    }
+    end
+}
+
 /// Open the real history db, creating it on first use.
 pub fn open() -> anyhow::Result<Db> {
     let path = data_dir()?.join("padloper").join("history.db");
@@ -122,6 +134,18 @@ impl Db {
             )
             .context("database error")?;
         Ok(())
+    }
+
+    /// [`Self::observe`] for each row, in one transaction.
+    pub fn observe_each(&self, rows: impl Iterator<Item = Observation>) -> anyhow::Result<()> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("database error")?;
+        for row in rows {
+            self.observe(row)?;
+        }
+        tx.commit().context("database error")
     }
 
     /// The newest `limit` commands, newest first. The picker relies on that
@@ -243,6 +267,18 @@ mod tests {
             "cannot locate the data directory: XDG_DATA_HOME and HOME are unset"
         );
         assert!(data_dir_from(None, Some(OsString::new())).is_err());
+    }
+
+    // An odd count of backslashes escapes the space. An even count is
+    // escaped backslashes, and the space is loose.
+    #[test]
+    fn trimming_keeps_an_escaped_space() {
+        assert_eq!(trim("  ls -la \n"), "ls -la");
+        assert_eq!(trim("cut -f2 -d\\  "), "cut -f2 -d\\ ");
+        assert_eq!(trim("echo a\\\\ "), "echo a\\\\");
+        assert_eq!(trim("echo a\\"), "echo a\\");
+        assert_eq!(trim(" \\ "), "\\ ");
+        assert_eq!(trim("  "), "");
     }
 
     // A file where a directory should be, so create_dir_all fails. The
