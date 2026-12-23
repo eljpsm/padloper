@@ -6,7 +6,7 @@
 //! of the screen. Moving up the screen therefore moves toward older commands
 //! and a higher index.
 
-use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -84,6 +84,12 @@ impl SearchState {
 
     pub fn push_char(&mut self, c: char) {
         self.query.push(c);
+        self.refilter();
+    }
+
+    /// Add pasted text.
+    pub fn push_str(&mut self, text: &str) {
+        self.query.push_str(text);
         self.refilter();
     }
 
@@ -190,9 +196,26 @@ impl SearchState {
                 .collect();
             return;
         }
-        // Smart casing: an all-lowercase query ignores case, and one capital
-        // makes the whole query case sensitive.
-        let pattern = Pattern::parse(&self.query, CaseMatching::Smart, Normalization::Smart);
+        // Smart casing: an all-lowercase word ignores case, and one capital
+        // makes that word case sensitive.
+        //
+        // Pattern::parse would read `!`, `^`, `$` and quotes as operators, and
+        // the query is often a command that holds them. The false keeps
+        // backslashes as they are.
+        let mut pattern = Pattern::default();
+        pattern.atoms = self
+            .query
+            .split_whitespace()
+            .map(|word| {
+                Atom::new(
+                    word,
+                    CaseMatching::Smart,
+                    Normalization::Smart,
+                    AtomKind::Fuzzy,
+                    false,
+                )
+            })
+            .collect();
         let matcher = &mut self.matcher;
         let buf = &mut self.buf;
         let mut scored: Vec<(u32, usize)> = self
@@ -260,6 +283,25 @@ mod tests {
         assert!(matched(&state).iter().all(|cmd| cmd.starts_with("git")));
     }
 
+    // The widgets search for the line on the prompt, so a command has to match
+    // its own text, whatever it holds.
+    #[test]
+    fn a_command_matches_its_own_text() {
+        for cmd in [
+            "find . -name '*.rs'",
+            "curl localhost -d '{\"id\":1}'",
+            "sed -n '10,20p'",
+            "git log ^main",
+            "test \"$a\" != b",
+            "rg cost$",
+            "ls Caf\u{e9}\\(1\\).pdf",
+            "printf 'a\tb\n'",
+        ] {
+            let state = SearchState::new(rows(&["ls", cmd]), cmd, None);
+            assert_eq!(state.selection(), Some(cmd));
+        }
+    }
+
     // Both contain "make", and nucleo scores the shorter one at least as
     // well, so this fixes the tiebreak direction rather than the score.
     #[test]
@@ -299,6 +341,13 @@ mod tests {
         state.move_up(2);
         let visible: Vec<&str> = state.visible_rows(2).map(|(_, r)| r.cmd.as_str()).collect();
         assert_eq!(visible, ["b", "c"]);
+        let marked: Vec<&str> = state
+            .visible_rows(2)
+            .filter(|(selected, _)| *selected)
+            .map(|(_, r)| r.cmd.as_str())
+            .collect();
+        assert_eq!(marked, ["c"]);
+        assert_eq!(state.selection(), Some("c"));
         state.move_down(2);
         state.move_down(2);
         let visible: Vec<&str> = state.visible_rows(2).map(|(_, r)| r.cmd.as_str()).collect();
@@ -310,7 +359,7 @@ mod tests {
     #[test]
     fn refilter_resets_the_selection_to_the_top() {
         let mut state = SearchState::new(rows(&["aa", "ab", "ac"]), "", None);
-        state.move_down(10);
+        state.move_up(10);
         state.push_char('a');
         assert_eq!(state.selection(), Some("aa"));
     }
