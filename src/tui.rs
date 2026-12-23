@@ -353,7 +353,7 @@ fn draw_to(
     let query = flatten(state.query());
     let query = tail(&query, cols.saturating_sub(prompt.width() + 1));
     queue!(w, Print(query))?;
-    let cursor = (prompt.width() + query.width()).min(cols.saturating_sub(1)) as u16;
+    let cursor = (prompt.width() + drawn_width(query)).min(cols.saturating_sub(1)) as u16;
     queue!(w, MoveTo(cursor, input), Show)?;
     Ok(())
 }
@@ -367,17 +367,20 @@ fn flatten(cmd: &str) -> String {
 /// Fit `text` in `max_width` columns. Long commands often differ only at the
 /// end, so the middle goes.
 fn cut_middle(text: &str, max_width: usize) -> Cow<'_, str> {
-    // Not text.width(): some Arabic letters measure less together than apart,
-    // and terminals draw them apart.
-    if truncate(text, max_width) == text {
+    if drawn_width(text) <= max_width {
         return text.into();
     }
     let kept = max_width.saturating_sub(3);
     let end = tail(text, kept / 2);
-    let end_width: usize = end.graphemes(true).map(|g| g.width()).sum();
-    let start = truncate(text, kept - end_width);
+    let start = truncate(text, kept - drawn_width(end));
     let dots = truncate("...", max_width);
     format!("{start}{dots}{end}").into()
+}
+
+/// Columns `text` takes on screen. Not `text.width()`: some Arabic letters
+/// measure less together than apart, and terminals draw them apart.
+fn drawn_width(text: &str) -> usize {
+    text.graphemes(true).map(|g| g.width()).sum()
 }
 
 /// The longest prefix that fits in `max_width` columns. Counts display
@@ -661,6 +664,14 @@ mod tests {
             rendered.contains("\x1b[5;1H>  --env production\x1b[5;20H"),
             "{rendered:?}"
         );
+
+        // Four columns, though the string measures two.
+        state.clear_line();
+        state.push_str("\u{644}\u{627}\u{644}\u{627}");
+        output.clear();
+        draw_to(&mut output, &state, 20, 5, 200).expect("draw");
+        let rendered = String::from_utf8_lossy(&output);
+        assert!(rendered.contains("\u{627}\x1b[5;7H"), "{rendered:?}");
     }
 
     // Drawing has no return value to assert on, so this checks the bytes
