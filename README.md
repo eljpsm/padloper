@@ -72,8 +72,12 @@ padloper add --exit 0 -- ls
 A command is recorded when it finishes. One that is still running when its
 terminal closes is not.
 
-Start a command with a space to keep it out. In Bash, `set +o history` keeps the
-rest of the session out.
+Start a command with a space to keep it out. In Zsh with `HIST_REDUCE_BLANKS`,
+that also needs `HIST_IGNORE_SPACE`. In Bash, `set +o history` keeps the rest of
+the session out.
+
+An import takes everything in the shell's own history file, which can hold
+commands that start with a space.
 
 There is no delete command. Use sqlite3, with a space in front so the pattern is
 not recorded too:
@@ -84,11 +88,12 @@ not recorded too:
 
 ## Bash notes
 
+- Bash 4.4 or newer is needed.
 - With `ignoredups` or `ignoreboth` in `HISTCONTROL`, running the same command
   twice in a row keeps the first result and time.
 - All terminals share one history already. Remove `history -n` and `history -r`
-  from `PROMPT_COMMAND`, or commands from other terminals are recorded as run
-  here.
+  from `PROMPT_COMMAND`, or an empty Enter records the last command of another
+  terminal as run here.
 - For vi mode, put `set -o vi` above the padloper line. The keys work in insert
   mode.
 
