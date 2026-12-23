@@ -40,7 +40,7 @@ Then:
 ```bash
 # Bring over Atuin, Bash, Zsh, or Fish history. Atuin wins. HISTFILE wins
 # next. Otherwise padloper uses the history for $SHELL.
-padloper import
+HISTFILE="$HISTFILE" padloper import
 
 # Press ctrl+r or the up arrow to search.
 
@@ -66,6 +66,31 @@ padloper add --exit 0 -- ls
 | Search  | Enter                | Run the selected command                    |
 | Search  | Right arrow, Tab     | Put the selected command on the prompt line |
 | Search  | Esc, `ctrl+c`        | Cancel                                      |
+
+## What is recorded
+
+A command is recorded when it finishes. One that is still running when its
+terminal closes is not.
+
+Start a command with a space to keep it out. In Bash, `set +o history` keeps the
+rest of the session out.
+
+There is no delete command. Use sqlite3, with a space in front so the pattern is
+not recorded too:
+
+```bash
+ sqlite3 ~/.local/share/padloper/history.db "delete from history where cmd like '%word%'"
+```
+
+## Bash notes
+
+- With `ignoredups` or `ignoreboth` in `HISTCONTROL`, running the same command
+  twice in a row keeps the first result and time.
+- All terminals share one history already. Remove `history -n` and `history -r`
+  from `PROMPT_COMMAND`, or commands from other terminals are recorded as run
+  here.
+- For vi mode, put `set -o vi` above the padloper line. The keys work in insert
+  mode.
 
 ## Import flow
 
