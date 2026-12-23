@@ -11,7 +11,7 @@ use std::io::{self, BufWriter, IsTerminal, Write};
 use std::sync::Arc;
 
 use crossterm::cursor::{Hide, MoveTo, Show};
-use crossterm::event::{EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers, read};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, read};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{
     Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
@@ -64,9 +64,7 @@ struct AlternateScreenGuard;
 
 impl AlternateScreenGuard {
     fn new() -> io::Result<AlternateScreenGuard> {
-        // So a pasted newline is text and not Enter. Left on at exit: bash and
-        // zsh have it on at the prompt, and fish sets it again.
-        execute!(io::stderr(), EnterAlternateScreen, EnableBracketedPaste)?;
+        execute!(io::stderr(), EnterAlternateScreen)?;
         Ok(AlternateScreenGuard)
     }
 }
@@ -369,12 +367,15 @@ fn flatten(cmd: &str) -> String {
 /// Fit `text` in `max_width` columns. Long commands often differ only at the
 /// end, so the middle goes.
 fn cut_middle(text: &str, max_width: usize) -> Cow<'_, str> {
-    if text.width() <= max_width {
+    // Not text.width(): some Arabic letters measure less together than apart,
+    // and terminals draw them apart.
+    if truncate(text, max_width) == text {
         return text.into();
     }
     let kept = max_width.saturating_sub(3);
     let end = tail(text, kept / 2);
-    let start = truncate(text, kept - end.width());
+    let end_width: usize = end.graphemes(true).map(|g| g.width()).sum();
+    let start = truncate(text, kept - end_width);
     let dots = truncate("...", max_width);
     format!("{start}{dots}{end}").into()
 }
@@ -472,6 +473,11 @@ mod tests {
         // The wide character does not fit in the end, so the start gets its
         // column.
         assert_eq!(cut_middle("abcdefgh\u{754c}", 6), "abc...");
+        // Four columns, though the string measures two.
+        let arabic = "\u{644}\u{627}\u{644}\u{627}";
+        assert_eq!(cut_middle(arabic, 4), arabic);
+        assert_eq!(cut_middle(arabic, 3), "...");
+        assert_eq!(cut_middle("abcdef\u{644}\u{627}", 7), "ab...\u{644}\u{627}");
         assert_eq!(tail("a\u{754c}b", 3), "\u{754c}b");
         assert_eq!(tail("xe\u{301}", 1), "e\u{301}");
     }
@@ -637,6 +643,16 @@ mod tests {
         );
         assert!(!rendered.contains("\x1b[2K") && !rendered.contains('\x07'));
 
+        state.push_str("deploy\n--env");
+        output.clear();
+        draw_to(&mut output, &state, 20, 5, 200).expect("draw");
+        let rendered = String::from_utf8_lossy(&output);
+        assert!(
+            rendered.contains("> deploy  --env\x1b[5;16H"),
+            "{rendered:?}"
+        );
+
+        state.clear_line();
         state.push_str("deploy\n--image registry/app --env production");
         output.clear();
         draw_to(&mut output, &state, 20, 5, 200).expect("draw");

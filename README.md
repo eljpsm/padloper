@@ -63,7 +63,7 @@ padloper add --exit 0 -- ls
 | Search  | Backspace            | Delete one character                        |
 | Search  | `ctrl+w`             | Delete one word                             |
 | Search  | `ctrl+u`             | Clear the query                             |
-| Search  | Enter                | Run the selected command                    |
+| Search  | Enter, `ctrl+j`      | Run the selected command                    |
 | Search  | Right arrow, Tab     | Put the selected command on the prompt line |
 | Search  | Esc, `ctrl+c`        | Cancel                                      |
 

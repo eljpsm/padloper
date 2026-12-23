@@ -54,8 +54,9 @@
           version = cargoToml.version;
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeCheckInputs = testInputs;
-          env.PADLOPER_REQUIRE_SHELLS = "1";
+          # Only on Linux does nixpkgs have `script`.
+          nativeCheckInputs = pkgs.lib.optionals pkgs.stdenv.isLinux testInputs;
+          env = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux { PADLOPER_REQUIRE_SHELLS = "1"; };
           meta = {
             description = cargoToml.description;
             license = pkgs.lib.licenses.gpl3Plus;

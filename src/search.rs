@@ -284,7 +284,8 @@ mod tests {
     }
 
     // The widgets search for the line on the prompt, so a command has to match
-    // its own text, whatever it holds.
+    // its own text. One with a separate accent mark (e, then U+0301) does not:
+    // the matcher drops the mark from the command and not from the query.
     #[test]
     fn a_command_matches_its_own_text() {
         for cmd in [
