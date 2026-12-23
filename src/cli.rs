@@ -27,6 +27,9 @@ pub enum Command {
         /// Exit status of the command.
         #[arg(long)]
         exit: i32,
+        /// Directory the command was run from.
+        #[arg(long, hide = true)]
+        cwd: Option<std::ffi::OsString>,
         /// The command line, after --.
         // `last` puts everything past `--` here, so a recorded command that
         // looks like a flag is not parsed as one.
@@ -66,7 +69,7 @@ mod tests {
         let cli = Cli::try_parse_from(["padloper", "add", "--exit", "1", "--", "grep", "-r", "x"])
             .expect("parse");
         match cli.command {
-            Command::Add { exit, cmd } => {
+            Command::Add { exit, cmd, .. } => {
                 assert_eq!(exit, 1);
                 assert_eq!(cmd, ["grep", "-r", "x"]);
             }
