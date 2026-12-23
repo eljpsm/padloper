@@ -75,6 +75,36 @@ fn zsh_stays_quiet_under_strict_options() {
     );
 }
 
+#[test]
+fn zsh_prompts_do_not_show_the_hook_as_a_directory() {
+    let home = Home::new();
+    let Some(mut zsh) = home.open("zsh", "setopt auto_name_dirs") else {
+        return;
+    };
+    zsh.run("mkdir -p projects/company/api-server");
+    zsh.run("cd projects/company/api-server");
+    zsh.run("true a");
+    let output = zsh.run("print -rP '[%~]'");
+    assert!(
+        output.contains("[~/projects/company/api-server]"),
+        "{output:?}"
+    );
+}
+
+// Ctrl+c in another prompt hook leaves a command that padloper's hook has not
+// seen. The key stands in for that.
+#[test]
+fn a_hidden_zsh_command_does_not_stand_in_for_the_one_before() {
+    let home = Home::new();
+    let rc = "pend() { __padloper_cmd=pending }; zle -N pend; bindkey '^T' pend";
+    let Some(mut zsh) = home.open("zsh", rc) else {
+        return;
+    };
+    zsh.run("\x14 false");
+    zsh.run("true a");
+    assert_eq!(home.commands(), ["true a"]);
+}
+
 // Stands in for zsh-autosuggestions, which shows its suggestion this way.
 #[test]
 fn a_zsh_pick_drops_the_old_suggestion() {
@@ -118,6 +148,18 @@ fn fish_stays_quiet_without_padloper() {
     fish.run("set PATH /nowhere");
     let output = fish.run("true a");
     assert!(!output.contains("padloper"), "{output:?}");
+}
+
+#[test]
+fn fish_records_through_an_alias() {
+    let home = Home::new();
+    let Some(mut fish) = home.open("fish", "") else {
+        return;
+    };
+    fish.run(" alias padloper (command -s padloper)");
+    fish.run(" set PATH /nowhere");
+    fish.run("true a");
+    assert_eq!(home.commands(), ["true a"]);
 }
 
 #[test]

@@ -27,7 +27,7 @@ pub struct Home {
 }
 
 /// One recorded command, with its directory relative to the home.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub cmd: String,
     pub exit: i64,
@@ -62,8 +62,8 @@ impl Home {
     }
 
     /// Start a shell that runs `rc` and then the padloper snippet. None, with
-    /// a line on stderr, when this machine cannot run it. The nix build sets
-    /// PADLOPER_REQUIRE_SHELLS, so CI cannot pass by skipping.
+    /// a line on stderr, when this machine cannot run it. The nix build on
+    /// Linux sets PADLOPER_REQUIRE_SHELLS, so CI cannot pass by skipping.
     pub fn open(&self, shell: &str, rc: &str) -> Option<Term> {
         // `type bind` fails in a bash built without line editing.
         let probe = if shell == "bash" { "type bind" } else { "true" };
@@ -282,10 +282,10 @@ impl Term {
         self.run(&format!("\x1b[200~{text}\x1b[201~"))
     }
 
-    /// Press a key that opens the picker.
-    pub fn open_picker(&mut self, key: &str) {
+    /// Press a key that opens the picker. Returns the output up to there.
+    pub fn open_picker(&mut self, key: &str) -> String {
         self.send(key);
-        self.wait(PICKER);
+        self.wait(PICKER)
     }
 
     /// Press a key that closes the picker and leaves the prompt line to edit.

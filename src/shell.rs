@@ -113,12 +113,15 @@ autoload -Uz add-zsh-hook
 
 # Declared for nounset and warn_create_global. Keeps the values when .zshrc is
 # sourced again.
-typeset -g __padloper_cmd="${__padloper_cmd-}" __padloper_cwd="${__padloper_cwd-}"
+typeset -g __padloper_cmd="${__padloper_cmd-}"
+# An array, because AUTO_NAME_DIRS would show a string with a path in the prompt.
+typeset -ga __padloper_cwd
 
 __padloper_preexec() {
+    __padloper_cmd=$1
     # A leading space keeps a command out of history.
-    [[ $1 == ' '* ]] || __padloper_cmd=$1
-    __padloper_cwd=$PWD
+    [[ $1 == ' '* ]] && __padloper_cmd=
+    __padloper_cwd=("$PWD")
 }
 add-zsh-hook preexec __padloper_preexec
 
@@ -181,7 +184,7 @@ function __padloper_record --on-event fish_postexec
         return
     end
     # Fish reports an unknown command whatever stderr points at.
-    if command -q padloper
+    if type -q padloper
         padloper add --exit $exit_code --cwd "$__padloper_cwd" -- $argv[1] 2>/dev/null
     end
 end
