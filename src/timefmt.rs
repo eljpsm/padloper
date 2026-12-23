@@ -12,11 +12,15 @@ pub fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Coarse age for display: now, 5m, 3h, 2d, 4w, 6mo, 2y.
+/// Coarse age for display: now, 5m, 3h, 2d, 4w, 6mo, 2y. Empty for 0, which
+/// marks an imported command that has no time.
 ///
 /// Buckets are approximate above a week: months are 30 days and years are
 /// 365. The column is a glance, not a date.
 pub fn relative_time(now: i64, ts: i64) -> String {
+    if ts == 0 {
+        return String::new();
+    }
     // Clocks move backwards (ntp, suspend), and imported rows can carry a
     // future timestamp. Clamp instead of printing a negative age.
     let d = (now - ts).max(0);
@@ -48,12 +52,18 @@ mod tests {
         assert_eq!(relative_time(1000, 1000), "now");
         assert_eq!(relative_time(1000, 941), "now");
         assert_eq!(relative_time(1000, 940), "1m");
-        assert_eq!(relative_time(3600, 0), "1h");
-        assert_eq!(relative_time(86400, 0), "1d");
-        assert_eq!(relative_time(7 * 86400, 0), "1w");
-        assert_eq!(relative_time(30 * 86400, 0), "1mo");
-        assert_eq!(relative_time(365 * 86400, 0), "1y");
-        assert_eq!(relative_time(2 * 365 * 86400, 0), "2y");
+        assert_eq!(relative_time(1 + 3600, 1), "1h");
+        assert_eq!(relative_time(1 + 86400, 1), "1d");
+        assert_eq!(relative_time(1 + 2 * 86400, 1), "2d");
+        assert_eq!(relative_time(1 + 7 * 86400, 1), "1w");
+        assert_eq!(relative_time(1 + 30 * 86400, 1), "1mo");
+        assert_eq!(relative_time(1 + 365 * 86400, 1), "1y");
+        assert_eq!(relative_time(1 + 2 * 365 * 86400, 1), "2y");
+    }
+
+    #[test]
+    fn an_unknown_time_has_no_age() {
+        assert_eq!(relative_time(100, 0), "");
     }
 
     #[test]

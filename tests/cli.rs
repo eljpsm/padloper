@@ -119,6 +119,18 @@ fn list_on_a_fresh_db_prints_nothing_and_exits_zero() {
     assert_eq!(stdout(&list), "");
 }
 
+// A full disk must not pass for a complete listing.
+#[test]
+fn list_fails_when_it_cannot_write() {
+    let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") else {
+        return;
+    };
+    let tree = TempTree::new("list-full");
+    tree.run(&["add", "--exit", "0", "--", "ls"]);
+    let status = tree.cmd(&["list"]).stdout(full).status().unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
 #[test]
 fn init_prints_the_snippet_for_each_shell() {
     let tree = TempTree::new("init");
@@ -179,7 +191,7 @@ fn import_detects_zsh_extended_history() {
 
     assert_eq!(code(&import), 0, "{}", stderr(&import));
     let list = stdout(&tree.run(&["list"]));
-    assert!(list.contains("printf foo\\"));
+    assert!(list.contains("printf foo\nbar"));
     assert!(list.contains("pwd"));
 }
 
@@ -264,6 +276,51 @@ fn import_prefers_the_atuin_db_and_skips_tombstones() {
     assert!(!list.contains("from histfile"));
 }
 
+// Stock Bash writes no times. An import after the hook has recorded something
+// must leave that alone and put the old lines below it, every time it runs.
+#[test]
+fn importing_untimed_history_again_changes_nothing_live() {
+    let tree = TempTree::new("import-untimed");
+    tree.run(&["add", "--exit", "3", "--", "make"]);
+    let histfile = tree.write("hist", "old one\nmake\nold two\n");
+    for _ in 0..2 {
+        let mut cmd = tree.cmd(&["import"]);
+        cmd.env("HISTFILE", &histfile).env("SHELL", "/bin/bash");
+        assert_eq!(code(&cmd.output().unwrap()), 0);
+        assert_eq!(
+            stdout(&tree.run(&["list"])),
+            "now\t3\tmake\n\t\told two\n\t\told one\n"
+        );
+    }
+}
+
+// A newer Atuin keeps its db below HOME, outside the XDG tree.
+#[test]
+fn import_finds_a_newer_atuin_db() {
+    let tree = TempTree::new("import-new-atuin");
+    let histfile = tree.write("hist", "from histfile\n");
+    let atuin = tree.write("home/.atuin/data/history.db", "");
+    rusqlite::Connection::open(&atuin)
+        .unwrap()
+        .execute_batch(
+            "create table history (
+               id text primary key, timestamp integer, exit integer,
+               command text, cwd text, session text, deleted_at integer
+             );
+             insert into history values
+               ('a', 1700000000000000000, 0, 'from atuin', '/x', 's', null);",
+        )
+        .unwrap();
+    let mut command = tree.cmd(&["import"]);
+    command
+        .env("HOME", tree.root.path().join("home"))
+        .env("HISTFILE", histfile);
+
+    assert_eq!(code(&command.output().unwrap()), 0);
+    let list = stdout(&tree.run(&["list"]));
+    assert!(list.contains("from atuin") && !list.contains("from histfile"));
+}
+
 // The next rung down: with no atuin db, an explicit HISTFILE wins over the
 // history the shell would have been asked for.
 #[test]
@@ -315,6 +372,7 @@ fn zsh_does_not_guess_a_default_history_file() {
 
     assert_eq!(code(&import), 1);
     assert!(stderr(&import).contains("nothing to import"));
+    assert!(stderr(&import).contains("HISTFILE=$HISTFILE padloper import"));
 }
 
 // Precedence picks a source once. After that a failure is reported, not

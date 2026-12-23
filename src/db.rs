@@ -7,6 +7,8 @@
 //! answer "how often" or "where else did I run this".
 
 use std::ffi::OsString;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -85,6 +87,18 @@ fn data_dir_from(xdg: Option<OsString>, home: Option<OsString>) -> anyhow::Resul
     }
 }
 
+/// Drop the whitespace around a command, but keep a space the command
+/// escapes: `cut -d\ ` without it ends in a line continuation.
+pub(crate) fn trim(cmd: &str) -> &str {
+    let cmd = cmd.trim_start();
+    let end = cmd.trim_end();
+    let backslashes = end.len() - end.trim_end_matches('\\').len();
+    if backslashes % 2 == 1 && cmd[end.len()..].starts_with(' ') {
+        return &cmd[..end.len() + 1];
+    }
+    end
+}
+
 /// Open the real history db, creating it on first use.
 pub fn open() -> anyhow::Result<Db> {
     let path = data_dir()?.join("padloper").join("history.db");
@@ -102,12 +116,15 @@ impl Db {
         let open_context = || format!("cannot open {}", path.display());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(open_context)?;
+            // History can hold secrets, and the shells keep theirs private.
+            let _ = std::fs::set_permissions(parent, Permissions::from_mode(0o700));
         }
         let conn = Connection::open(path).with_context(open_context)?;
         conn.busy_timeout(Duration::from_millis(5000))
             .with_context(open_context)?;
-        conn.pragma_update(None, "journal_mode", "wal")
-            .with_context(open_context)?;
+        // On a new db this fails at once when another process is making the
+        // same switch. That process finishes it.
+        let _ = conn.pragma_update(None, "journal_mode", "wal");
         conn.execute_batch(SCHEMA).with_context(open_context)?;
         Ok(Db { conn })
     }
@@ -118,7 +135,7 @@ impl Db {
         self.conn
             .execute(
                 OBSERVE,
-                params![row.cmd, row.cwd, row.exit, row.ts, row.session],
+                params![row.cmd, row.cwd, row.exit, row.ts, row.session, 0],
             )
             .context("database error")?;
         Ok(())
@@ -164,7 +181,8 @@ impl Db {
     }
 
     /// Record many commands in one transaction, the shape import needs: a
-    /// failure part way through leaves the db untouched.
+    /// failure part way through leaves the db untouched. A row that was already
+    /// there with an exit status stays as it is.
     ///
     /// Returns how many rows were written, which is not the row count of the
     /// db. Blank commands are skipped, and repeats collapse onto one row.
@@ -174,15 +192,25 @@ impl Db {
     {
         let tx = self.conn.transaction().context("database error")?;
         let mut count = 0u64;
+        let last_id: i64 = tx
+            .query_row("select coalesce(max(id), 0) from history", [], |r| r.get(0))
+            .context("database error")?;
         {
             let mut stmt = tx.prepare(OBSERVE).context("database error")?;
             for row in rows {
-                let cmd = row.cmd.trim();
+                let cmd = trim(&row.cmd);
                 if cmd.is_empty() {
                     continue;
                 }
-                stmt.execute(params![cmd, row.cwd, row.exit, row.ts, row.session])
-                    .context("database error")?;
+                stmt.execute(params![
+                    cmd,
+                    row.cwd,
+                    row.exit,
+                    row.ts,
+                    row.session,
+                    last_id
+                ])
+                .context("database error")?;
                 count += 1;
             }
         }
@@ -195,7 +223,9 @@ impl Db {
 /// metadata set if this sighting is at least as new as the stored one.
 ///
 /// The `where` clause is what makes import safe to run at any time and more
-/// than once: an older sighting cannot overwrite what a live shell recorded.
+/// than once. ?6 is the last id from before an import. A row up to it that has
+/// an exit status was recorded by a live shell, or is as good, so it stays. A
+/// live shell passes 0 and can refresh any row.
 /// Refreshing id makes same-second observations sort by arrival, since ts
 /// alone cannot separate them.
 const OBSERVE: &str = "
@@ -204,7 +234,8 @@ values (?1, ?2, ?3, ?4, ?5)
 on conflict(cmd) do update set
   id = excluded.id, cwd = excluded.cwd, exit = excluded.exit,
   ts = excluded.ts, session = excluded.session
-where history.ts is null or excluded.ts >= history.ts
+where history.ts is null
+  or (excluded.ts >= history.ts and (history.exit is null or history.id > ?6))
 ";
 
 // Most of these pin down OBSERVE. Its conflict rules decide what history
@@ -243,6 +274,18 @@ mod tests {
             "cannot locate the data directory: XDG_DATA_HOME and HOME are unset"
         );
         assert!(data_dir_from(None, Some(OsString::new())).is_err());
+    }
+
+    // An odd count of backslashes escapes the space. An even count is
+    // escaped backslashes, and the space is loose.
+    #[test]
+    fn trimming_keeps_an_escaped_space() {
+        assert_eq!(trim("  ls -la \n"), "ls -la");
+        assert_eq!(trim("cut -f2 -d\\  "), "cut -f2 -d\\ ");
+        assert_eq!(trim("echo a\\\\ "), "echo a\\\\");
+        assert_eq!(trim("echo a\\"), "echo a\\");
+        assert_eq!(trim(" \\ "), "\\ ");
+        assert_eq!(trim("  "), "");
     }
 
     // A file where a directory should be, so create_dir_all fails. The
@@ -339,6 +382,47 @@ mod tests {
         assert_eq!(rows[0].ts, 500);
         assert_eq!(rows[0].exit, Some(0));
         assert_eq!(rows[1].cmd, "pwd");
+    }
+
+    // An import can see the run a live shell recorded, in the same second or
+    // later. Within one import the newest run still wins.
+    #[test]
+    fn an_import_leaves_live_rows_alone() {
+        let (_dir, mut db) = temp_db();
+        db.observe(observation("make", Some("/live"), Some(2), 100, Some("s")))
+            .expect("insert");
+        db.observe_all(vec![
+            observation("make", None, None, 100, None),
+            observation("make", Some("/other"), Some(0), 300, Some("other")),
+            observation("ls", Some("/old"), Some(1), 100, None),
+            observation("ls", Some("/new"), Some(0), 200, None),
+        ])
+        .expect("import");
+
+        let rows = db.recent(10).expect("recent");
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|r| (r.cmd.as_str(), r.ts, r.cwd.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [("ls", 200, Some("/new")), ("make", 100, Some("/live"))]
+        );
+    }
+
+    // Also for a directory an older version made.
+    #[test]
+    fn the_directory_is_private() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("padloper");
+        std::fs::create_dir(&parent).expect("create");
+        std::fs::set_permissions(&parent, Permissions::from_mode(0o755)).expect("chmod");
+        Db::open_at(&parent.join("history.db")).expect("open");
+        let mode = std::fs::metadata(&parent)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     // A partial update would leave a row describing two different runs, so
