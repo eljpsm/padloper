@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 // `unique` on cmd is what makes the row a projection rather than a log; the
 // upsert in OBSERVE depends on it. The index covers the recency ordering
@@ -190,7 +190,12 @@ impl Db {
     where
         I: IntoIterator<Item = Observation>,
     {
-        let tx = self.conn.transaction().context("database error")?;
+        // Immediate, because a transaction that reads first does not wait for
+        // another writer.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("database error")?;
         let mut count = 0u64;
         let last_id: i64 = tx
             .query_row("select coalesce(max(id), 0) from history", [], |r| r.get(0))
@@ -396,8 +401,12 @@ mod tests {
             observation("make", Some("/other"), Some(0), 300, Some("other")),
             observation("ls", Some("/old"), Some(1), 100, None),
             observation("ls", Some("/new"), Some(0), 200, None),
+            observation("pwd", None, None, 50, None),
         ])
         .expect("import");
+        // Nothing was known about `pwd`, so a later import can fill it in.
+        db.observe_all([observation("pwd", Some("/pwd"), Some(0), 50, None)])
+            .expect("import");
 
         let rows = db.recent(10).expect("recent");
         let rows: Vec<_> = rows
@@ -406,8 +415,27 @@ mod tests {
             .collect();
         assert_eq!(
             rows,
-            [("ls", 200, Some("/new")), ("make", 100, Some("/live"))]
+            [
+                ("ls", 200, Some("/new")),
+                ("make", 100, Some("/live")),
+                ("pwd", 50, Some("/pwd"))
+            ]
         );
+    }
+
+    #[test]
+    fn an_import_waits_for_another_writer() {
+        let (dir, mut db) = temp_db();
+        let other = Connection::open(dir.path().join("history.db")).expect("open");
+        other.execute_batch("begin immediate").expect("lock");
+        std::thread::scope(|scope| {
+            let import = scope.spawn(|| db.observe_all([observation("ls", None, None, 100, None)]));
+            // Long enough for the import to reach the lock. A slow machine can
+            // only make this pass, never fail.
+            std::thread::sleep(Duration::from_millis(200));
+            other.execute_batch("commit").expect("unlock");
+            assert_eq!(import.join().expect("join").expect("import"), 1);
+        });
     }
 
     // Also for a directory an older version made.

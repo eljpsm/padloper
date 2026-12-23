@@ -125,14 +125,16 @@ fn existing_source(path: PathBuf, format: Format) -> Option<Source> {
 fn read_text(path: &Path, requested: Format) -> anyhow::Result<Vec<Observation>> {
     // Shell history files can hold arbitrary bytes, so decode lossily.
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-    // Text that zsh escaped is never valid UTF-8, so valid text has nothing to
-    // undo.
-    let text = String::from_utf8(bytes)
-        .unwrap_or_else(|err| String::from_utf8_lossy(&unmetafy(err.as_bytes())).into_owned());
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
     let format = match requested {
         Format::Detect => detect_format(&text, shell_name().as_deref() == Some("zsh")),
         format => format,
     };
+    // Text that zsh escaped is never valid UTF-8, so valid text has nothing to
+    // undo.
+    if format == Format::Zsh && std::str::from_utf8(&bytes).is_err() {
+        text = String::from_utf8_lossy(&unmetafy(&bytes)).into_owned();
+    }
     parse_text(&text, format)
         .map_err(|message| anyhow!("cannot parse {}: {message}", path.display()))
 }
@@ -154,15 +156,28 @@ fn unmetafy(bytes: &[u8]) -> Vec<u8> {
 /// Guess a format. Fish and timed Bash show on the first non-blank line. Zsh
 /// can switch between plain and extended lines in one file, so one header
 /// anywhere is enough. A file of plain lines has no marker, and `zsh_user`
-/// settles it.
+/// settles it unless Bash left a trace.
 fn detect_format(text: &str, zsh_user: bool) -> Format {
     let first = text.lines().map(str::trim).find(|line| !line.is_empty());
     match first {
         Some(line) if line.starts_with("- cmd: ") => Format::Fish,
         Some(line) if timestamp_comment(line).is_some() => Format::Bash,
-        Some(_) if zsh_user || text.lines().any(|line| zsh_header(line).is_some()) => Format::Zsh,
+        Some(_) if text.lines().any(|line| zsh_header(line).is_some()) => Format::Zsh,
+        Some(_) if zsh_user && !bash_wrote(text) => Format::Zsh,
         _ => Format::Bash,
     }
+}
+
+/// Whether a command starts the way no plain Zsh line does: with a Bash
+/// timestamp, or with a colon that has no backslash before it. The later lines
+/// of a multiline command can start with anything.
+fn bash_wrote(text: &str) -> bool {
+    let mut inside = false;
+    text.lines().any(|line| {
+        let found = !inside && (line.starts_with(": ") || timestamp_comment(line).is_some());
+        inside = line.ends_with('\\');
+        found
+    })
 }
 
 fn parse_text(text: &str, format: Format) -> Result<Vec<Observation>, String> {
@@ -416,6 +431,10 @@ mod tests {
         // anything, unless the user runs Zsh.
         assert_eq!(detect_format("plain\n", false), Format::Bash);
         assert_eq!(detect_format("plain\n", true), Format::Zsh);
+        // Unless Bash wrote it. The lines of one command do not count.
+        assert_eq!(detect_format("ls\n: > log\n", true), Format::Bash);
+        assert_eq!(detect_format("ls\n#100\npwd\n", true), Format::Bash);
+        assert_eq!(detect_format("a\\\n: b\\\n#100\n", true), Format::Zsh);
     }
 
     // "plain" precedes the first timestamp and stands alone; the two lines
@@ -548,6 +567,14 @@ mod tests {
         std::fs::write(&path, "echo \u{30c6}\u{30b9}\u{30c8}\n").expect("write");
         let rows = read_text(&path, Format::Bash).expect("read");
         assert_eq!(commands(&rows)[0].0, "echo \u{30c6}\u{30b9}\u{30c8}");
+
+        // Bash escapes nothing, also next to a byte that is not UTF-8.
+        std::fs::write(&path, b"cat \xe9\necho \xc4\x83\nls\n").expect("write");
+        let rows = read_text(&path, Format::Bash).expect("read");
+        assert_eq!(
+            commands(&rows),
+            [("cat \u{fffd}", 0), ("echo \u{103}", 0), ("ls", 0)]
+        );
     }
 
     // Import failures point at a file the user can go look at, so every

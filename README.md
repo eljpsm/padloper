@@ -101,10 +101,14 @@ nothing about which shell wrote it, so its format comes from its lines:
 | ---------------------------------------------- | --------- |
 | The first nonblank one starts with ` - cmd:  ` | Fish      |
 | The first nonblank one is a Bash timestamp     | Bash      |
-| Any Zsh extended header, or `SHELL` is Zsh     | Zsh       |
+| Any one has a Zsh extended header              | Zsh       |
+| `SHELL` is Zsh, and Bash wrote none of them    | Zsh       |
 | Anything else                                  | Bash      |
 
-A command with no recorded time sorts below the others and shows no age.
+A timestamp line, or a command that starts with a bare `: `, is from Bash.
+
+A command with no recorded time sorts below the others and shows no age. In a Zsh
+file, one that follows a command with a time takes that time.
 
 History lives in `$XDG_DATA_HOME/padloper/history.db`, or
 `~/.local/share/padloper/history.db`.

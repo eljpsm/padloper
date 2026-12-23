@@ -102,6 +102,41 @@ fn adding_the_same_command_twice_keeps_one_row() {
     assert!(out.contains("\t0\tls"));
 }
 
+// Without the space, the backslash would continue the line.
+#[test]
+fn a_trailing_escaped_space_is_kept() {
+    let tree = TempTree::new("escaped-space");
+    tree.run(&["add", "--exit", "0", "--", "cut -d\\ "]);
+    let histfile = tree.write("hist", "tr -d \\ \n");
+    let mut cmd = tree.cmd(&["import"]);
+    cmd.env("HISTFILE", &histfile);
+    cmd.output().unwrap();
+    assert_eq!(
+        stdout(&tree.run(&["list"])),
+        "now\t0\tcut -d\\ \n\t\ttr -d \\ \n"
+    );
+}
+
+// Several shells can reach their first prompt together. The hook hides an
+// error, so a command that fails here is lost.
+#[test]
+fn first_commands_on_a_new_db_are_all_kept() {
+    for round in 0..8 {
+        let tree = TempTree::new("first-use");
+        let adds: Vec<_> = (0..20)
+            .map(|i| {
+                tree.cmd(&["add", "--exit", "0", "--", &format!("cmd {i}")])
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for mut add in adds {
+            assert!(add.wait().unwrap().success(), "round {round}");
+        }
+        assert_eq!(stdout(&tree.run(&["list"])).lines().count(), 20);
+    }
+}
+
 // A bare Enter at the prompt reaches the hook as whitespace. It has to
 // record nothing and still exit 0, since the hook passes $? through.
 #[test]
@@ -193,6 +228,18 @@ fn import_detects_zsh_extended_history() {
     let list = stdout(&tree.run(&["list"]));
     assert!(list.contains("printf foo\nbar"));
     assert!(list.contains("pwd"));
+}
+
+// Zsh writes no header without EXTENDED_HISTORY, so only $SHELL tells.
+#[test]
+fn import_reads_plain_zsh_history_for_a_zsh_user() {
+    let tree = TempTree::new("import-plain-zsh");
+    let histfile = tree.write("hist", "printf foo\\\nbar\npwd\n");
+    let mut cmd = tree.cmd(&["import"]);
+    cmd.env("HISTFILE", &histfile).env("SHELL", "/bin/zsh");
+
+    assert_eq!(stdout(&cmd.output().unwrap()), "imported 2 commands\n");
+    assert!(stdout(&tree.run(&["list"])).contains("printf foo\nbar\n"));
 }
 
 // With no HISTFILE, $SHELL picks the source. Fish is the only shell with a
