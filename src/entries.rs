@@ -58,11 +58,12 @@ fn first_new(last: Option<&Entry>, entries: &[Entry]) -> usize {
 }
 
 /// Index of the oldest of the `max` newest entries. Bash does not count a
-/// comment, so neither does this.
+/// comment or a blank line, so neither does this.
 fn first_run(new: &[Entry], max: usize) -> usize {
     let mut left = max.max(1);
     for (i, entry) in new.iter().enumerate().rev() {
-        if entry.text.trim_ascii_start().starts_with(b"#") {
+        let text = entry.text.trim_ascii_start();
+        if text.is_empty() || text.starts_with(b"#") {
             continue;
         }
         if left == 0 {
@@ -202,6 +203,8 @@ mod tests {
         assert_eq!(new_commands(input, 1), ["# note", "cd"]);
         // A syntax error is an entry and runs nothing.
         assert_eq!(new_commands(input, 0), ["# note", "cd"]);
+        let input = b"\n    1  \x1eold\n    2  \x1els\n    3  \x1e\t\n    4  \x1ecd\n";
+        assert_eq!(new_commands(input, 2), ["ls", "cd"]);
     }
 
     #[test]

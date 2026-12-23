@@ -207,8 +207,8 @@ fn a_cancel_does_not_end_a_shell_with_errexit() {
     assert!(bash.run("echo al''ive").contains("alive\r\n"));
 }
 
-// An entry can appear or change without a command. None of these ran here, so
-// what is known about them has to stay.
+// An entry can appear without a command. Only the newest one is taken for a
+// command that ran, so what is known about the others stays.
 #[test]
 fn history_that_did_not_run_is_not_recorded() {
     let home = Home::new();
@@ -293,4 +293,32 @@ fn a_nested_bash_starts_on_its_own_under_allexport() {
     bash.wait("<2>");
     assert_eq!(home.commands()[..before.len()], before);
     assert_eq!(home.commands().len(), before.len() + 1);
+}
+
+// Terminals and prompts set PS0, and bash 5.3 counts differently with it.
+#[test]
+fn the_first_paste_is_complete_with_ps0() {
+    for rc in ["PS0=", "PS0='$(:)'", "PROMPT_COMMAND='mark; PS0=x'"] {
+        let home = Home::new();
+        let Some(mut bash) = home.open("bash", rc) else {
+            return;
+        };
+        bash.paste("true a\ntrue b\ntrue c");
+        assert_eq!(home.commands(), ["true a", "true b", "true c"], "{rc}");
+        bash.run("true d");
+        assert_eq!(home.commands().len(), 4, "{rc}");
+    }
+}
+
+// Bash before 4.4 has no `${x@P}`. The version is faked, so this checks the
+// branch and not the old bash.
+#[test]
+fn an_old_bash_records_the_newest_command() {
+    let home = Home::new();
+    let Some(mut bash) = home.open("bash", "BASH_VERSION='4.3.48(1)-release'") else {
+        return;
+    };
+    bash.run("true a");
+    bash.paste("true b\ntrue c");
+    assert_eq!(home.commands(), ["true a", "true c"]);
 }

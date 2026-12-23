@@ -56,7 +56,13 @@ __padloper_record() {
     # History can grow by more than what ran, as in `history -r`, or change
     # when an entry is edited. So bash's own count of the commands it ran caps
     # how many entries count as new.
-    ran=${ran@P}
+    case $BASH_VERSION in
+        # These cannot read the count, so only the newest entry is recorded.
+        [1-3].* | 4.[0-3].*) ran=0 ;;
+        *) ran=${ran@P} ;;
+    esac
+    # With PS0 set, bash 5.3 counts one less from the second prompt on.
+    [ -z "${PS0+x}" ] || [ -z "${__padloper_last+x}" ] || ran=$((ran + 1))
     local max=$((ran - ${__padloper_ran:-ran}))
     __padloper_cwd=$PWD __padloper_ran=$ran
     # Under `set -a` a nested shell would inherit these and skip its own start.
