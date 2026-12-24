@@ -88,7 +88,6 @@ not recorded too:
 
 ## Bash notes
 
-- Before Bash 4.4 a paste records only its last command.
 - With `ignoredups` or `ignoreboth` in `HISTCONTROL`, running the same command
   twice in a row keeps the first result and time.
 - All terminals share one history already. Remove `history -n` and `history -r`
