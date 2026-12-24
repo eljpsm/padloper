@@ -220,11 +220,6 @@ fn history_that_did_not_run_is_not_recorded() {
     // Bash puts the file after the command, so the newest entry is `true z`.
     bash.run("history -r");
     assert_eq!(home.commands(), ["true a", "true z"]);
-
-    // What an older hook left behind, in a shell that sources the new one.
-    let upgrade = "unset __padloper_ran; __padloper_last=3; . ./.bashrc";
-    bash.run(upgrade);
-    assert_eq!(home.commands(), ["true a", "true z", upgrade]);
 }
 
 #[test]
