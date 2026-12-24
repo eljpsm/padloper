@@ -1,6 +1,7 @@
 //! The command line surface. Doc comments here are user-facing: clap prints
 //! them as help text.
 
+use clap::builder::{OsStringValueParser, TypedValueParser};
 use clap::{Parser, Subcommand};
 
 use crate::shell::Shell;
@@ -40,8 +41,13 @@ pub enum Command {
     Search {
         /// Initial query.
         // The widgets pass the current prompt line, which can be empty, can
-        // start with a hyphen, and can hold anything else the user typed.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        // start with a hyphen, and can hold anything else the user typed, which
+        // need not be UTF-8.
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_parser = OsStringValueParser::new().map(|word| word.to_string_lossy().into_owned())
+        )]
         query: Vec<String>,
     },
     /// Print the last 50 commands as time, exit, and cmd, tab separated.
@@ -99,6 +105,18 @@ mod tests {
         let cli = Cli::try_parse_from(["padloper", "search", "-n", "foo"]).expect("parse");
         match cli.command {
             Command::Search { query } => assert_eq!(query, ["-n", "foo"]),
+            other => panic!("expected search, got {other:?}"),
+        }
+    }
+
+    // Tab completion can put an old file name on the prompt.
+    #[test]
+    fn search_accepts_a_query_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStringExt;
+        let word = std::ffi::OsString::from_vec(b"caf\xe9".to_vec());
+        let args = ["padloper".into(), "search".into(), "--".into(), word];
+        match Cli::try_parse_from(args).expect("parse").command {
+            Command::Search { query } => assert_eq!(query, ["caf\u{fffd}"]),
             other => panic!("expected search, got {other:?}"),
         }
     }

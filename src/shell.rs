@@ -229,6 +229,10 @@ function __padloper_search
     status is-interactive-read 2>/dev/null; and return
     # Fish splits command output on newlines, so a multiline command comes
     # back as several elements and has to be joined again.
+    #
+    # Fish turns this off before a widget runs. It makes a pasted newline text
+    # and not Enter. Bash and zsh leave it as it is at the prompt.
+    printf '\e[?2004h' >/dev/tty
     set -l lines (padloper search -- (commandline))
     set -l action $status
     set -l out (string join \n -- $lines)
