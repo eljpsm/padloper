@@ -30,7 +30,14 @@ fn execute(command: Command) -> anyhow::Result<ExitCode> {
             print!("{}", shell.snippet());
             Ok(ExitCode::SUCCESS)
         }
-        Command::Add { exit, cmd } => success(add(exit, &cmd.join(" "))),
+        Command::Add { exit, cwd, cmd } => {
+            // Go back to where the command started, so the picker and the
+            // recorder name the directory the same way. It can be gone by now.
+            if let Some(dir) = cwd {
+                let _ = std::env::set_current_dir(dir);
+            }
+            success(add(exit, &cmd.join(" ")))
+        }
         Command::Search { query } => search(&query.join(" ")),
         Command::List => success(list()),
         Command::Import => success(import()),

@@ -111,6 +111,53 @@ fn an_empty_command_records_nothing() {
     assert_eq!(stdout(&tree.run(&["list"])), "");
 }
 
+// What a hook relies on: the file, the time in seconds, and the directory the
+// command started in rather than the one it ended in.
+#[test]
+fn add_records_the_time_and_the_starting_directory() {
+    let tree = TempTree::new("add-metadata");
+    let sub = tree.root.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    tree.run(&["add", "--exit", "0", "--", "here"]);
+    tree.run(&["add", "--exit=-1", "--cwd", "sub", "--", "started in sub"]);
+    tree.run(&[
+        "add",
+        "--exit",
+        "0",
+        "--cwd",
+        "gone",
+        "--",
+        "started in gone",
+    ]);
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let db = tree.root.path().join("data/padloper/history.db");
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("select cmd, cwd, exit, ts from history order by id")
+        .unwrap();
+    let rows: Vec<(String, String, i64, i64)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let root = tree.root.path().canonicalize().unwrap();
+    let (root, sub) = (root.to_str().unwrap(), sub.canonicalize().unwrap());
+    let expected = [
+        ("here", root, 0),
+        ("started in sub", sub.to_str().unwrap(), -1),
+        ("started in gone", root, 0),
+    ];
+    for (row, (cmd, cwd, exit)) in rows.iter().zip(expected) {
+        assert_eq!((row.0.as_str(), row.1.as_str(), row.2), (cmd, cwd, exit));
+        assert!((now - 60..=now).contains(&row.3), "ts was {}", row.3);
+    }
+    assert_eq!(rows.len(), 3);
+}
+
 #[test]
 fn list_on_a_fresh_db_prints_nothing_and_exits_zero() {
     let tree = TempTree::new("fresh-list");

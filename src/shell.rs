@@ -146,15 +146,25 @@ fi
 
 autoload -Uz add-zsh-hook
 
+# Declared for nounset and warn_create_global. Keeps the values when .zshrc is
+# sourced again.
+typeset -g __padloper_cmd="${__padloper_cmd-}"
+# An array, because AUTO_NAME_DIRS would show a string with a path in the prompt.
+typeset -ga __padloper_cwd
+
 __padloper_preexec() {
     __padloper_cmd=$1
+    # A leading space keeps a command out of history.
+    [[ $1 == ' '* ]] && __padloper_cmd=
+    __padloper_cwd=("$PWD")
 }
 add-zsh-hook preexec __padloper_preexec
 
 __padloper_record() {
     local exit=$?
     if [[ -n "$__padloper_cmd" ]]; then
-        padloper add --exit "$exit" -- "$__padloper_cmd" 2>/dev/null
+        # The = lets a negative status through.
+        padloper add --exit="$exit" --cwd "$__padloper_cwd" -- "$__padloper_cmd" 2>/dev/null
         __padloper_cmd=""
     fi
 }
@@ -175,7 +185,8 @@ __padloper_search() {
             ;;
         10)
             if [[ -n "$out" ]]; then
-                BUFFER=$out
+                # zsh-autosuggestions would leave its old suggestion behind.
+                BUFFER=$out POSTDISPLAY=
                 CURSOR=${#BUFFER}
             fi
             ;;
@@ -197,14 +208,25 @@ const FISH_INIT: &str = r#"if not set -q PADLOPER_SESSION
     set -gx PADLOPER_SESSION (printf '%04x%04x%04x%04x' (random) (random) (random) (random))
 end
 
+function __padloper_preexec --on-event fish_preexec
+    set -g __padloper_cwd $PWD
+end
+
 function __padloper_record --on-event fish_postexec
     set -l exit_code $status
-    if test -n "$argv[1]"
-        padloper add --exit $exit_code -- $argv[1] 2>/dev/null
+    # A leading space or a private session keeps a command out of history.
+    if test -z "$argv[1]"; or string match -q ' *' -- $argv[1]; or set -q fish_private_mode
+        return
+    end
+    # Fish reports an unknown command whatever stderr points at.
+    if type -q padloper
+        padloper add --exit $exit_code --cwd "$__padloper_cwd" -- $argv[1] 2>/dev/null
     end
 end
 
 function __padloper_search
+    # A question asked with `read` uses the same keys. Fish 3 cannot tell.
+    status is-interactive-read 2>/dev/null; and return
     # Fish splits command output on newlines, so a multiline command comes
     # back as several elements and has to be joined again.
     set -l lines (padloper search -- (commandline))
@@ -224,8 +246,19 @@ function __padloper_search
     end
     commandline -f repaint
 end
+# Vi mode starts in insert.
 bind \cr __padloper_search
-bind up __padloper_search
+bind -M insert \cr __padloper_search
+if string match -q '3.*' -- $version
+    # Here `bind up` would bind the letters u and p.
+    bind \e\[A __padloper_search
+    bind \eOA __padloper_search
+    bind -M insert \e\[A __padloper_search
+    bind -M insert \eOA __padloper_search
+else
+    bind up __padloper_search
+    bind -M insert up __padloper_search
+end
 "#;
 
 // These assert on the text. They catch a snippet that lost a binding or
@@ -269,6 +302,8 @@ mod tests {
         assert!(ZSH_INIT.contains("bindkey '^[[A' __padloper_search"));
         assert!(ZSH_INIT.contains("bindkey '^[OA' __padloper_search"));
         assert!(FISH_INIT.contains("bind up __padloper_search"));
+        assert!(FISH_INIT.contains(r"bind \e\[A __padloper_search"));
+        assert!(FISH_INIT.contains(r"bind \eOA __padloper_search"));
     }
 
     // An earlier revision prefixed the command with an action marker. The
