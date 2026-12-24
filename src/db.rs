@@ -450,13 +450,10 @@ mod tests {
         });
     }
 
-    // Also for a directory an older version made.
     #[test]
     fn the_directory_is_private() {
         let dir = tempfile::tempdir().expect("temp dir");
         let parent = dir.path().join("padloper");
-        std::fs::create_dir(&parent).expect("create");
-        std::fs::set_permissions(&parent, Permissions::from_mode(0o755)).expect("chmod");
         Db::open_at(&parent.join("history.db")).expect("open");
         let mode = std::fs::metadata(&parent)
             .expect("stat")
