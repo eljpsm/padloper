@@ -95,14 +95,18 @@ flowchart LR
 ```
 
 A file picked from `SHELL` is parsed as that shell wrote it. HISTFILE says
-nothing about which shell wrote it, so its format comes from the first nonblank
-line:
+nothing about which shell wrote it, so its format comes from its lines:
 
-| First nonblank line     | Parsed as    |
-| ----------------------- | ------------ |
-| Starts with ` - cmd:  ` | Fish         |
-| A Zsh extended header   | Zsh extended |
-| Anything else           | Bash         |
+| Lines                                               | Parsed as |
+| --------------------------------------------------- | --------- |
+| The first nonblank one starts with ` - cmd:  `      | Fish      |
+| The first nonblank one is a Bash timestamp          | Bash      |
+| Any one has a Zsh extended header                   | Zsh       |
+| `SHELL` is Zsh, and the file is not `.bash_history` | Zsh       |
+| Anything else                                       | Bash      |
+
+A command with no recorded time sorts below the others and shows no age. In a Zsh
+file, one that follows a command with a time takes that time.
 
 History lives in `$XDG_DATA_HOME/padloper/history.db`, or
 `~/.local/share/padloper/history.db`.

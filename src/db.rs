@@ -7,11 +7,13 @@
 //! answer "how often" or "where else did I run this".
 
 use std::ffi::OsString;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 // `unique` on cmd is what makes the row a projection rather than a log; the
 // upsert in OBSERVE depends on it. The index covers the recency ordering
@@ -114,12 +116,15 @@ impl Db {
         let open_context = || format!("cannot open {}", path.display());
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(open_context)?;
+            // History can hold secrets, and the shells keep theirs private.
+            let _ = std::fs::set_permissions(parent, Permissions::from_mode(0o700));
         }
         let conn = Connection::open(path).with_context(open_context)?;
         conn.busy_timeout(Duration::from_millis(5000))
             .with_context(open_context)?;
-        conn.pragma_update(None, "journal_mode", "wal")
-            .with_context(open_context)?;
+        // On a new db this fails at once when another process is making the
+        // same switch. That process finishes it.
+        let _ = conn.pragma_update(None, "journal_mode", "wal");
         conn.execute_batch(SCHEMA).with_context(open_context)?;
         Ok(Db { conn })
     }
@@ -130,7 +135,7 @@ impl Db {
         self.conn
             .execute(
                 OBSERVE,
-                params![row.cmd, row.cwd, row.exit, row.ts, row.session],
+                params![row.cmd, row.cwd, row.exit, row.ts, row.session, 0],
             )
             .context("database error")?;
         Ok(())
@@ -188,7 +193,8 @@ impl Db {
     }
 
     /// Record many commands in one transaction, the shape import needs: a
-    /// failure part way through leaves the db untouched.
+    /// failure part way through leaves the db untouched. A row that was already
+    /// there with an exit status stays as it is.
     ///
     /// Returns how many rows were written, which is not the row count of the
     /// db. Blank commands are skipped, and repeats collapse onto one row.
@@ -196,17 +202,32 @@ impl Db {
     where
         I: IntoIterator<Item = Observation>,
     {
-        let tx = self.conn.transaction().context("database error")?;
+        // Immediate, because a transaction that reads first does not wait for
+        // another writer.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("database error")?;
         let mut count = 0u64;
+        let last_id: i64 = tx
+            .query_row("select coalesce(max(id), 0) from history", [], |r| r.get(0))
+            .context("database error")?;
         {
             let mut stmt = tx.prepare(OBSERVE).context("database error")?;
             for row in rows {
-                let cmd = row.cmd.trim();
+                let cmd = trim(&row.cmd);
                 if cmd.is_empty() {
                     continue;
                 }
-                stmt.execute(params![cmd, row.cwd, row.exit, row.ts, row.session])
-                    .context("database error")?;
+                stmt.execute(params![
+                    cmd,
+                    row.cwd,
+                    row.exit,
+                    row.ts,
+                    row.session,
+                    last_id
+                ])
+                .context("database error")?;
                 count += 1;
             }
         }
@@ -219,7 +240,9 @@ impl Db {
 /// metadata set if this sighting is at least as new as the stored one.
 ///
 /// The `where` clause is what makes import safe to run at any time and more
-/// than once: an older sighting cannot overwrite what a live shell recorded.
+/// than once. ?6 is the last id from before an import. A row up to it that has
+/// an exit status was recorded by a live shell, or is as good, so it stays. A
+/// live shell passes 0 and can refresh any row.
 /// Refreshing id makes same-second observations sort by arrival, since ts
 /// alone cannot separate them.
 const OBSERVE: &str = "
@@ -228,7 +251,8 @@ values (?1, ?2, ?3, ?4, ?5)
 on conflict(cmd) do update set
   id = excluded.id, cwd = excluded.cwd, exit = excluded.exit,
   ts = excluded.ts, session = excluded.session
-where history.ts is null or excluded.ts >= history.ts
+where history.ts is null
+  or (excluded.ts >= history.ts and (history.exit is null or history.id > ?6))
 ";
 
 // Most of these pin down OBSERVE. Its conflict rules decide what history
@@ -375,6 +399,70 @@ mod tests {
         assert_eq!(rows[0].ts, 500);
         assert_eq!(rows[0].exit, Some(0));
         assert_eq!(rows[1].cmd, "pwd");
+    }
+
+    // An import can see the run a live shell recorded, in the same second or
+    // later. Within one import the newest run still wins.
+    #[test]
+    fn an_import_leaves_live_rows_alone() {
+        let (_dir, mut db) = temp_db();
+        db.observe(observation("make", Some("/live"), Some(2), 100, Some("s")))
+            .expect("insert");
+        db.observe_all(vec![
+            observation("make", None, None, 100, None),
+            observation("make", Some("/other"), Some(0), 300, Some("other")),
+            observation("ls", Some("/old"), Some(1), 100, None),
+            observation("ls", Some("/new"), Some(0), 200, None),
+            observation("pwd", None, None, 50, None),
+        ])
+        .expect("import");
+        // Nothing was known about `pwd`, so a later import can fill it in.
+        db.observe_all([observation("pwd", Some("/pwd"), Some(0), 50, None)])
+            .expect("import");
+
+        let rows = db.recent(10).expect("recent");
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|r| (r.cmd.as_str(), r.ts, r.cwd.as_deref()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("ls", 200, Some("/new")),
+                ("make", 100, Some("/live")),
+                ("pwd", 50, Some("/pwd"))
+            ]
+        );
+    }
+
+    #[test]
+    fn an_import_waits_for_another_writer() {
+        let (dir, mut db) = temp_db();
+        let other = Connection::open(dir.path().join("history.db")).expect("open");
+        other.execute_batch("begin immediate").expect("lock");
+        std::thread::scope(|scope| {
+            let import = scope.spawn(|| db.observe_all([observation("ls", None, None, 100, None)]));
+            // Long enough for the import to reach the lock. A slow machine can
+            // only make this pass, never fail.
+            std::thread::sleep(Duration::from_millis(200));
+            other.execute_batch("commit").expect("unlock");
+            assert_eq!(import.join().expect("join").expect("import"), 1);
+        });
+    }
+
+    // Also for a directory an older version made.
+    #[test]
+    fn the_directory_is_private() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let parent = dir.path().join("padloper");
+        std::fs::create_dir(&parent).expect("create");
+        std::fs::set_permissions(&parent, Permissions::from_mode(0o755)).expect("chmod");
+        Db::open_at(&parent.join("history.db")).expect("open");
+        let mode = std::fs::metadata(&parent)
+            .expect("stat")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     // A partial update would leave a row describing two different runs, so

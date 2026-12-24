@@ -52,7 +52,7 @@ fn success(result: anyhow::Result<()>) -> anyhow::Result<ExitCode> {
 /// Record one command. Runs on every prompt, so it must stay quiet and
 /// cheap; a bare Enter reaches here as an empty command and records nothing.
 fn add(exit: i32, cmd: &str) -> anyhow::Result<()> {
-    let cmd = cmd.trim();
+    let cmd = db::trim(cmd);
     if cmd.is_empty() {
         return Ok(());
     }
@@ -139,20 +139,25 @@ fn list() -> anyhow::Result<()> {
     let db = db::open()?;
     let now = unix_now();
     let mut out = std::io::stdout().lock();
-    write_list(db.list()?, now, &mut out);
-    Ok(())
+    Ok(write_list(db.list()?, now, &mut out)?)
 }
 
 /// Split from [`list`] so the closed-pipe path can be tested against a
 /// writer that fails on demand, rather than a real pipe.
-fn write_list(rows: impl IntoIterator<Item = db::ListRow>, now: i64, mut out: impl Write) {
+fn write_list(
+    rows: impl IntoIterator<Item = db::ListRow>,
+    now: i64,
+    mut out: impl Write,
+) -> std::io::Result<()> {
     for row in rows {
         let exit = row.exit.map(|e| e.to_string()).unwrap_or_default();
-        // A closed pipe (list | head) ends the listing. Not a failure.
-        if writeln!(out, "{}\t{}\t{}", relative_time(now, row.ts), exit, row.cmd).is_err() {
-            break;
+        match writeln!(out, "{}\t{}\t{}", relative_time(now, row.ts), exit, row.cmd) {
+            // A closed pipe (list | head) ends the listing. Not a failure.
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => break,
+            result => result?,
         }
     }
+    Ok(())
 }
 
 fn import() -> anyhow::Result<()> {
@@ -240,7 +245,7 @@ mod tests {
             closed: false,
         };
 
-        write_list(rows, 100, &mut out);
+        write_list(rows, 100, &mut out).expect("a closed pipe is not a failure");
 
         assert_eq!(out.bytes, b"now\t\tfirst\n");
     }

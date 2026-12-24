@@ -14,7 +14,6 @@ use anyhow::{Context, anyhow, bail};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::db::{Db, Observation};
-use crate::timefmt::unix_now;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Format {
@@ -25,6 +24,10 @@ enum Format {
     Zsh,
     Fish,
 }
+
+/// The timestamp of a command whose history has none. It sorts below every
+/// command with one, and shows no age.
+const NO_TIME: i64 = 0;
 
 /// Where the history is coming from. Atuin is a sqlite db read directly;
 /// everything else is a text file needing a parser.
@@ -37,7 +40,10 @@ enum Source {
 /// than once: [`crate::db::Db::observe_all`] merges rather than appends.
 pub fn run(db: &mut Db) -> anyhow::Result<u64> {
     let Some(source) = locate_source() else {
-        bail!("nothing to import: no atuin db and no history file");
+        bail!(
+            "nothing to import: no atuin db and no history file \
+             (in zsh, run: HISTFILE=$HISTFILE padloper import)"
+        );
     };
     let mut rows = match source {
         Source::Atuin(path) => read_atuin(&path)?,
@@ -66,6 +72,13 @@ fn locate_source() -> Option<Source> {
             return Some(Source::Atuin(atuin));
         }
     }
+    // Where a newer Atuin puts it on a machine that had none.
+    if let Some(home) = nonempty_env("HOME") {
+        let atuin = PathBuf::from(home).join(".atuin/data/history.db");
+        if atuin.exists() {
+            return Some(Source::Atuin(atuin));
+        }
+    }
     if let Some(histfile) = nonempty_env("HISTFILE") {
         return Some(Source::Text {
             path: histfile.into(),
@@ -73,11 +86,7 @@ fn locate_source() -> Option<Source> {
         });
     }
 
-    match nonempty_env("SHELL")
-        .as_deref()
-        .and_then(|shell| Path::new(shell).file_name())
-        .and_then(|name| name.to_str())
-    {
+    match shell_name().as_deref() {
         Some("fish") => fish_source(),
         // Zsh has no default history path. Guessing one risks importing
         // some other shell's file, so ask for HISTFILE instead.
@@ -85,6 +94,12 @@ fn locate_source() -> Option<Source> {
         // An unset or unrecognized SHELL is most often bash.
         _ => home_source(".bash_history", Format::Bash),
     }
+}
+
+/// The basename of $SHELL.
+fn shell_name() -> Option<String> {
+    let shell = nonempty_env("SHELL")?;
+    Some(Path::new(&shell).file_name()?.to_str()?.to_string())
 }
 
 fn nonempty_env(name: &str) -> Option<std::ffi::OsString> {
@@ -110,35 +125,57 @@ fn existing_source(path: PathBuf, format: Format) -> Option<Source> {
 fn read_text(path: &Path, requested: Format) -> anyhow::Result<Vec<Observation>> {
     // Shell history files can hold arbitrary bytes, so decode lossily.
     let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let text = String::from_utf8_lossy(&bytes);
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
     let format = match requested {
-        Format::Detect => detect_format(&text),
+        Format::Detect => {
+            let bash_file = path.file_name().is_some_and(|name| name == ".bash_history");
+            detect_format(&text, !bash_file && shell_name().as_deref() == Some("zsh"))
+        }
         format => format,
     };
-    parse_text(&text, format, unix_now())
+    // Text that zsh escaped is never valid UTF-8, so valid text has nothing to
+    // undo.
+    if format == Format::Zsh && std::str::from_utf8(&bytes).is_err() {
+        text = String::from_utf8_lossy(&unmetafy(&bytes)).into_owned();
+    }
+    parse_text(&text, format)
         .map_err(|message| anyhow!("cannot parse {}: {message}", path.display()))
 }
 
-/// Guess a format from the first non-blank line. Only Zsh and Fish are
-/// identifiable; Bash is the fallback because its plain form has no marker.
-fn detect_format(text: &str) -> Format {
-    if let Some(line) = text.lines().map(str::trim).find(|line| !line.is_empty()) {
-        if line.starts_with("- cmd: ") {
-            return Format::Fish;
+/// Undo the escape zsh puts on some bytes: 0x83, then the byte xor 32.
+fn unmetafy(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut bytes = bytes.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte == 0x83 {
+            out.extend(bytes.next().map(|byte| byte ^ 32));
+        } else {
+            out.push(byte);
         }
-        if zsh_header(line).is_some() {
-            return Format::Zsh;
-        }
-        return Format::Bash;
     }
-    Format::Bash
+    out
 }
 
-fn parse_text(text: &str, format: Format, fallback_ts: i64) -> Result<Vec<Observation>, String> {
+/// Guess a format. Fish and timed Bash show on the first non-blank line. Zsh
+/// can switch between plain and extended lines in one file, so one header
+/// anywhere is enough. A file of plain lines has no marker, so `plain_zsh`
+/// settles it.
+fn detect_format(text: &str, plain_zsh: bool) -> Format {
+    let first = text.lines().map(str::trim).find(|line| !line.is_empty());
+    match first {
+        Some(line) if line.starts_with("- cmd: ") => Format::Fish,
+        Some(line) if timestamp_comment(line).is_some() => Format::Bash,
+        Some(_) if text.lines().any(|line| zsh_header(line).is_some()) => Format::Zsh,
+        Some(_) if plain_zsh => Format::Zsh,
+        _ => Format::Bash,
+    }
+}
+
+fn parse_text(text: &str, format: Format) -> Result<Vec<Observation>, String> {
     match format {
-        Format::Bash => Ok(parse_bash(text, fallback_ts)),
+        Format::Bash => Ok(parse_bash(text)),
         Format::Zsh => parse_zsh(text),
-        Format::Fish => parse_fish(text, fallback_ts),
+        Format::Fish => parse_fish(text),
         Format::Detect => unreachable!("format must be detected before parsing"),
     }
 }
@@ -148,8 +185,8 @@ fn parse_text(text: &str, format: Format, fallback_ts: i64) -> Result<Vec<Observ
 ///
 /// With HISTTIMEFORMAT set, bash writes a `#<seconds>` line before each
 /// entry, and those lines are the only delimiter a multiline command has.
-/// Without it there is no timestamp at all and everything gets `fallback_ts`.
-fn parse_bash(text: &str, fallback_ts: i64) -> Vec<Observation> {
+/// Without it there is no timestamp at all and everything gets `NO_TIME`.
+fn parse_bash(text: &str) -> Vec<Observation> {
     // Timestamp lines delimit multiline entries:
     // https://www.gnu.org/software/bash/manual/html_node/Bash-History-Facilities.html
     let mut out = Vec::new();
@@ -169,7 +206,7 @@ fn parse_bash(text: &str, fallback_ts: i64) -> Vec<Observation> {
                 lines.push(line);
             }
         } else {
-            push_observation(&mut out, line, fallback_ts);
+            push_observation(&mut out, line, NO_TIME);
         }
     }
     push_multiline(&mut out, current);
@@ -192,11 +229,11 @@ fn push_multiline(out: &mut Vec<Observation>, entry: Option<(i64, Vec<&str>)>) {
     }
 }
 
-/// Parse Zsh EXTENDED_HISTORY, `: <start>:<elapsed>;<command>`.
+/// Parse Zsh history: EXTENDED_HISTORY lines, `: <start>:<elapsed>;<command>`,
+/// and the plain lines zsh writes without that option.
 ///
-/// Strict, unlike the bash parser. A file that looks like zsh history but
-/// holds a broken record is more likely a mangled file than a shell padloper
-/// should guess at, and every entry here carries a real timestamp to lose.
+/// Strict about a broken header, unlike the bash parser. That is more likely a
+/// mangled file than a shell padloper should guess at.
 fn parse_zsh(text: &str) -> Result<Vec<Observation>, String> {
     // EXTENDED_HISTORY record format:
     // https://zsh.sourceforge.io/Doc/Release/Options.html#History
@@ -204,24 +241,24 @@ fn parse_zsh(text: &str) -> Result<Vec<Observation>, String> {
     let mut current: Option<(i64, String)> = None;
 
     for (index, line) in text.lines().enumerate() {
-        if let Some((ts, cmd)) = zsh_header(line) {
+        if let Some((_, cmd)) = current.as_mut().filter(|(_, cmd)| cmd.ends_with('\\')) {
+            // Zsh writes a newline inside a command as a backslash and a
+            // newline. It adds a space to a command that ends in a backslash.
+            cmd.pop();
+            cmd.push('\n');
+            cmd.push_str(line);
+        } else if let Some((ts, cmd)) = zsh_header(line) {
             push_zsh(&mut out, current.take());
             current = Some((ts, cmd.to_string()));
         } else if line.starts_with(": ") {
-            // Looks like a record and did not parse as one. A continuation
-            // line would be a command starting with ": ", which is rare
-            // enough to be worth reporting instead of guessing.
+            // A plain command that starts with a colon has a backslash first.
             return Err(format!("line {} has an invalid Zsh record", index + 1));
-        } else if let Some((_, cmd)) = &mut current {
-            // Zsh escapes the newline in a multiline command, so anything
-            // after a header belongs to it.
-            cmd.push('\n');
-            cmd.push_str(line);
-        } else if !line.trim().is_empty() {
-            return Err(format!(
-                "line {} mixes plain and Zsh extended history",
-                index + 1
-            ));
+        } else {
+            // A plain line after a timed one ran no earlier than that.
+            let ts = current.as_ref().map_or(NO_TIME, |(ts, _)| *ts);
+            push_zsh(&mut out, current.take());
+            let cmd = line.strip_prefix('\\').filter(|cmd| cmd.starts_with(':'));
+            current = Some((ts, cmd.unwrap_or(line).to_string()));
         }
     }
     push_zsh(&mut out, current);
@@ -230,11 +267,13 @@ fn parse_zsh(text: &str) -> Result<Vec<Observation>, String> {
 
 /// Split `: <start>:<elapsed>;<command>` into its start time and command.
 /// Both numbers must be digits, which is what keeps a plain command
-/// beginning with ": " from reading as a header.
+/// beginning with ": " from reading as a header. The elapsed time is negative
+/// when the clock was set back meanwhile.
 fn zsh_header(line: &str) -> Option<(i64, &str)> {
     let fields = line.strip_prefix(": ")?;
     let (timestamp, rest) = fields.split_once(':')?;
     let (duration, cmd) = rest.split_once(';')?;
+    let duration = duration.strip_prefix('-').unwrap_or(duration);
     if timestamp.is_empty()
         || duration.is_empty()
         || !timestamp.bytes().all(|b| b.is_ascii_digit())
@@ -254,8 +293,8 @@ fn push_zsh(out: &mut Vec<Observation>, entry: Option<(i64, String)>) {
 /// Parse Fish history. Strict, for the same reason as [`parse_zsh`].
 ///
 /// The format looks like YAML but is not, so this reads it line by line the
-/// way fish writes it. `when` is optional in principle, hence `fallback_ts`.
-fn parse_fish(text: &str, fallback_ts: i64) -> Result<Vec<Observation>, String> {
+/// way fish writes it. `when` is optional in principle, hence `NO_TIME`.
+fn parse_fish(text: &str) -> Result<Vec<Observation>, String> {
     // Fish owns this YAML-like format and escape scheme:
     // https://github.com/fish-shell/fish-shell/blob/9654f5e4bd00066e8d0db7fdb66e7b12458f8f4e/src/history/yaml_backend.rs#L8-L70
     let mut out = Vec::new();
@@ -266,7 +305,7 @@ fn parse_fish(text: &str, fallback_ts: i64) -> Result<Vec<Observation>, String> 
             push_fish(&mut out, current.take());
             let cmd = unescape_fish(encoded)
                 .map_err(|message| format!("line {} {message}", index + 1))?;
-            current = Some((cmd, fallback_ts));
+            current = Some((cmd, NO_TIME));
         } else if let Some(value) = line.strip_prefix("  when: ") {
             let Some((_, ts)) = &mut current else {
                 return Err(format!("line {} has metadata before a command", index + 1));
@@ -371,30 +410,35 @@ mod tests {
 
     #[test]
     fn detects_structured_history_formats() {
-        assert_eq!(detect_format("#100\nls\n"), Format::Bash);
-        assert_eq!(detect_format(": 100:0;ls\n"), Format::Zsh);
-        assert_eq!(detect_format("- cmd: ls\n  when: 100\n"), Format::Fish);
-        // A blank file and an unmarked line both land on Bash, the only
-        // parser that accepts anything.
-        assert_eq!(detect_format("\n  \n"), Format::Bash);
-        assert_eq!(detect_format("plain\n"), Format::Bash);
+        for plain_zsh in [false, true] {
+            let detect = |text| detect_format(text, plain_zsh);
+            assert_eq!(detect("#100\nls\n"), Format::Bash);
+            assert_eq!(detect(": 100:0;ls\n"), Format::Zsh);
+            assert_eq!(detect("plain\n: 100:0;ls\n"), Format::Zsh);
+            assert_eq!(detect("- cmd: ls\n  when: 100\n"), Format::Fish);
+            assert_eq!(detect("\n  \n"), Format::Bash);
+        }
+        // An unmarked line lands on Bash, the only parser that accepts
+        // anything, unless Zsh is the better guess.
+        assert_eq!(detect_format("plain\n", false), Format::Bash);
+        assert_eq!(detect_format("plain\n", true), Format::Zsh);
     }
 
     // "plain" precedes the first timestamp and stands alone; the two lines
     // after #100 are one command, because only a timestamp ends an entry.
     #[test]
     fn bash_timestamps_delimit_multiline_commands() {
-        let rows = parse_bash("plain\n#100\nprintf foo\nbar\n#200\npwd\n", 999);
+        let rows = parse_bash("plain\n#100\nprintf foo\nbar\n#200\npwd\n");
         assert_eq!(
             commands(&rows),
-            [("plain", 999), ("printf foo\nbar", 100), ("pwd", 200)]
+            [("plain", NO_TIME), ("printf foo\nbar", 100), ("pwd", 200)]
         );
     }
 
     #[test]
     fn bash_without_timestamps_keeps_one_command_per_line() {
-        let rows = parse_bash("ls\npwd\n", 999);
-        assert_eq!(commands(&rows), [("ls", 999), ("pwd", 999)]);
+        let rows = parse_bash("ls\npwd\n");
+        assert_eq!(commands(&rows), [("ls", NO_TIME), ("pwd", NO_TIME)]);
     }
 
     // Three near misses that all stay commands: a bare "#", a comment, and
@@ -403,31 +447,54 @@ mod tests {
     // that never get a command, and empty entries are dropped.
     #[test]
     fn bash_rejects_timestamp_lookalikes_and_drops_empty_entries() {
-        let rows = parse_bash("#\n#nope\n#9223372036854775808\n#100\n#200\npwd\n", 999);
+        let rows = parse_bash("#\n#nope\n#9223372036854775808\n#100\n#200\npwd\n");
         assert_eq!(
             commands(&rows),
             [
-                ("#", 999),
-                ("#nope", 999),
-                ("#9223372036854775808", 999),
+                ("#", NO_TIME),
+                ("#nope", NO_TIME),
+                ("#9223372036854775808", NO_TIME),
                 ("pwd", 200)
             ]
         );
     }
 
-    // The trailing backslash is zsh's own escaped newline, so it stays in
-    // the command text along with the newline it escapes.
+    // The trailing backslash is zsh's own escape for the newline. The second
+    // command has a line continuation of its own, and keeps that one. A line
+    // inside a command can look like a broken header.
     #[test]
     fn zsh_extended_history_keeps_metadata_and_continuations() {
-        let rows = parse_zsh(": 100:2;printf foo\\\nbar\n: 200:0;pwd\n").expect("parse");
-        assert_eq!(commands(&rows), [("printf foo\\\nbar", 100), ("pwd", 200)]);
+        let rows =
+            parse_zsh(": 100:2;printf foo\\\nbar\n: 200:-1;ls \\\\\n-l\n: 300:0;pwd\\\n: \"$x\"\n")
+                .expect("parse");
+        assert_eq!(
+            commands(&rows),
+            [
+                ("printf foo\nbar", 100),
+                ("ls \\\n-l", 200),
+                ("pwd\n: \"$x\"", 300)
+            ]
+        );
+    }
+
+    // Turning EXTENDED_HISTORY on or off leaves both kinds in the file. A plain
+    // line after a timed one takes its time.
+    #[test]
+    fn zsh_plain_lines_are_commands() {
+        let rows = parse_zsh("a\\\nb\n\\: c\n: 100:0;ls\npwd\n").expect("parse");
+        assert_eq!(
+            commands(&rows),
+            [
+                ("a\nb", NO_TIME),
+                (": c", NO_TIME),
+                ("ls", 100),
+                ("pwd", 100)
+            ]
+        );
     }
 
     #[test]
-    fn zsh_rejects_mixed_or_malformed_records() {
-        // A plain line before any header: the file is not what detection
-        // said it was, and the rest cannot be trusted either.
-        assert!(parse_zsh("plain\n: 100:0;ls\n").is_err());
+    fn zsh_rejects_malformed_records() {
         // Header shape with a non-numeric timestamp.
         assert!(parse_zsh(": nope:0;ls\n").is_err());
         // Non-numeric duration.
@@ -446,35 +513,55 @@ mod tests {
     // to be skipped without ending the entry.
     #[test]
     fn fish_history_decodes_commands_and_ignores_metadata() {
-        let rows = parse_fish(
-            "- cmd: printf foo\\nbar\\\\baz\n  when: 100\n  paths:\n    - /tmp\n",
-            999,
-        )
-        .expect("parse");
+        let rows =
+            parse_fish("- cmd: printf foo\\nbar\\\\baz\n  when: 100\n  paths:\n    - /tmp\n")
+                .expect("parse");
         assert_eq!(commands(&rows), [("printf foo\nbar\\baz", 100)]);
     }
 
     #[test]
     fn fish_rejects_malformed_records() {
         // Metadata with no command to attach it to.
-        assert!(parse_fish("  when: 100\n", 999).is_err());
+        assert!(parse_fish("  when: 100\n").is_err());
         // An escape fish does not write. Treating it as a literal would
         // import a command that differs from the one that ran.
-        assert!(parse_fish("- cmd: bad\\q\n", 999).is_err());
+        assert!(parse_fish("- cmd: bad\\q\n").is_err());
         // A backslash at end of line, so the escape has nothing to escape.
-        assert!(parse_fish("- cmd: bad\\\n", 999).is_err());
+        assert!(parse_fish("- cmd: bad\\\n").is_err());
         // A `when` that is not a number.
-        assert!(parse_fish("- cmd: ls\n  when: nope\n", 999).is_err());
+        assert!(parse_fish("- cmd: ls\n  when: nope\n").is_err());
         // Not fish history at all.
-        assert!(parse_fish("plain\n", 999).is_err());
+        assert!(parse_fish("plain\n").is_err());
     }
 
-    // A record whose `when` is missing still imports, dated now. Losing the
-    // command would be worse than dating it wrong.
+    // A record whose `when` is missing still imports.
     #[test]
-    fn fish_uses_the_fallback_time_and_keeps_multiple_records() {
-        let rows = parse_fish("- cmd: first\n- cmd: second\n  when: 200\n", 999).expect("parse");
-        assert_eq!(commands(&rows), [("first", 999), ("second", 200)]);
+    fn fish_keeps_a_record_without_a_time() {
+        let rows = parse_fish("- cmd: first\n- cmd: second\n  when: 200\n").expect("parse");
+        assert_eq!(commands(&rows), [("first", NO_TIME), ("second", 200)]);
+    }
+
+    // Zsh writes c3 a0 as c3 83 80, and e2 80 93 as e2 80 83 b3. The Japanese
+    // text holds an 83 too, and is valid as it is.
+    #[test]
+    fn zsh_escaped_bytes_are_decoded() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("histfile");
+        std::fs::write(&path, b": 100:0;echo \xc3\x83\x80 \xe2\x80\x83\xb3\n").expect("write");
+        let rows = read_text(&path, Format::Detect).expect("read");
+        assert_eq!(commands(&rows), [("echo \u{e0} \u{2013}", 100)]);
+
+        std::fs::write(&path, "echo \u{30c6}\u{30b9}\u{30c8}\n").expect("write");
+        let rows = read_text(&path, Format::Zsh).expect("read");
+        assert_eq!(commands(&rows)[0].0, "echo \u{30c6}\u{30b9}\u{30c8}");
+
+        // Bash escapes nothing, also next to a byte that is not UTF-8.
+        std::fs::write(&path, b"cat \xe9\necho \xc4\x83\nls\n").expect("write");
+        let rows = read_text(&path, Format::Bash).expect("read");
+        assert_eq!(
+            commands(&rows),
+            [("cat \u{fffd}", 0), ("echo \u{103}", 0), ("ls", 0)]
+        );
     }
 
     // Import failures point at a file the user can go look at, so every
