@@ -10,6 +10,7 @@ const SEP: u8 = 0x1e;
 #[derive(Debug, PartialEq)]
 struct Entry<'a> {
     num: u64,
+    /// Empty for an entry that was edited and left, because that never ran.
     text: &'a [u8],
 }
 
@@ -41,7 +42,8 @@ fn first_new(last: Option<&Entry>, entries: &[Entry]) -> usize {
     let (Some(last), Some(first)) = (last, entries.first()) else {
         return 0;
     };
-    if let Some(i) = entries.iter().position(|entry| entry == last) {
+    let is_last = |entry: &Entry| entry.num == last.num && [last.text, b""].contains(&entry.text);
+    if let Some(i) = entries.iter().position(is_last) {
         return i + 1;
     }
     // A paste longer than HISTSIZE pushed `last` out.
@@ -76,8 +78,16 @@ fn first_run(new: &[Entry], max: usize) -> usize {
 
 fn parse(input: &[u8]) -> Vec<Entry<'_>> {
     let mut out: Vec<Entry> = Vec::new();
-    // Where the text of the entry being read starts.
-    let mut open: Option<(u64, usize)> = None;
+    // The entry being read, with where its text starts.
+    let mut open: Option<(u64, bool, usize)> = None;
+    let entry = |(num, edited, start): (u64, bool, usize), end| Entry {
+        num,
+        text: if edited {
+            b""
+        } else {
+            trim_newlines(&input[start..end])
+        },
+    };
     for at in 0..input.len() {
         let sep = match &input[at..] {
             [SEP, ..] => 1,
@@ -89,24 +99,13 @@ fn parse(input: &[u8]) -> Vec<Entry<'_>> {
             .rposition(|b| *b == b'\n')
             .map_or(0, |i| i + 1);
         // A separator inside a command has no number in front of it.
-        let Some(num) = number(&input[line..at]) else {
+        let Some((num, edited)) = number(&input[line..at]) else {
             continue;
         };
-        if let Some((num, start)) = open {
-            out.push(Entry {
-                num,
-                text: trim_newlines(&input[start..line]),
-            });
-        }
-        open = Some((num, at + sep));
+        out.extend(open.map(|open| entry(open, line)));
+        open = Some((num, edited, at + sep));
     }
-    if let Some((num, start)) = open {
-        let text = &input[start..];
-        out.push(Entry {
-            num,
-            text: trim_newlines(text),
-        });
-    }
+    out.extend(open.map(|open| entry(open, input.len())));
     out
 }
 
@@ -117,11 +116,13 @@ fn trim_newlines(text: &[u8]) -> &[u8] {
     &text[..end]
 }
 
-/// The number in `  501  `, or `  501* ` for an edited entry.
-fn number(head: &[u8]) -> Option<u64> {
+/// The number in `  501  `, or in `  501* ` for an edited entry, and whether it
+/// was edited.
+fn number(head: &[u8]) -> Option<(u64, bool)> {
     let head = std::str::from_utf8(head).ok()?;
-    let digits = head.strip_suffix("  ").or(head.strip_suffix("* "))?;
-    digits.trim_start_matches(' ').parse().ok()
+    let edited = head.ends_with("* ");
+    let digits = head.strip_suffix(if edited { "* " } else { "  " })?;
+    Some((digits.trim_start_matches(' ').parse().ok()?, edited))
 }
 
 #[cfg(test)]
@@ -205,6 +206,13 @@ mod tests {
         assert_eq!(new_commands(input, 0), ["# note", "cd"]);
         let input = b"\n    1  \x1eold\n    2  \x1els\n    3  \x1e\t\n    4  \x1ecd\n";
         assert_eq!(new_commands(input, 2), ["ls", "cd"]);
+    }
+
+    #[test]
+    fn an_edited_entry_did_not_run() {
+        let input =
+            b"    2  \x1els\n    1  \x1els -l\n    2* \x1els -l\n    3  \x1ecd\n    4  \x1emake\n";
+        assert_eq!(new_commands(input, 99), ["cd", "make"]);
     }
 
     #[test]

@@ -129,7 +129,7 @@ fn read_text(path: &Path, requested: Format) -> anyhow::Result<Vec<Observation>>
     let format = match requested {
         Format::Detect => {
             let bash_file = path.file_name().is_some_and(|name| name == ".bash_history");
-            detect_format(&text, !bash_file && shell_name().as_deref() == Some("zsh"))
+            detect_format(&text, bash_file, shell_name().as_deref() == Some("zsh"))
         }
         format => format,
     };
@@ -158,15 +158,16 @@ fn unmetafy(bytes: &[u8]) -> Vec<u8> {
 
 /// Guess a format. Fish and timed Bash show on the first non-blank line. Zsh
 /// can switch between plain and extended lines in one file, so one header
-/// anywhere is enough. A file of plain lines has no marker, so `plain_zsh`
-/// settles it.
-fn detect_format(text: &str, plain_zsh: bool) -> Format {
+/// anywhere is enough, except in a file named for Bash, which can hold a line
+/// copied from Zsh. A file of plain lines has no marker, so `zsh_user` settles it.
+fn detect_format(text: &str, bash_file: bool, zsh_user: bool) -> Format {
     let first = text.lines().map(str::trim).find(|line| !line.is_empty());
     match first {
         Some(line) if line.starts_with("- cmd: ") => Format::Fish,
         Some(line) if timestamp_comment(line).is_some() => Format::Bash,
-        Some(_) if text.lines().any(|line| zsh_header(line).is_some()) => Format::Zsh,
-        Some(_) if plain_zsh => Format::Zsh,
+        Some(line) if zsh_header(line).is_some() => Format::Zsh,
+        Some(_) if bash_file => Format::Bash,
+        Some(_) if zsh_user || text.lines().any(|line| zsh_header(line).is_some()) => Format::Zsh,
         _ => Format::Bash,
     }
 }
@@ -410,8 +411,8 @@ mod tests {
 
     #[test]
     fn detects_structured_history_formats() {
-        for plain_zsh in [false, true] {
-            let detect = |text| detect_format(text, plain_zsh);
+        for zsh_user in [false, true] {
+            let detect = |text| detect_format(text, false, zsh_user);
             assert_eq!(detect("#100\nls\n"), Format::Bash);
             assert_eq!(detect(": 100:0;ls\n"), Format::Zsh);
             assert_eq!(detect("plain\n: 100:0;ls\n"), Format::Zsh);
@@ -420,8 +421,12 @@ mod tests {
         }
         // An unmarked line lands on Bash, the only parser that accepts
         // anything, unless Zsh is the better guess.
-        assert_eq!(detect_format("plain\n", false), Format::Bash);
-        assert_eq!(detect_format("plain\n", true), Format::Zsh);
+        assert_eq!(detect_format("plain\n", false, false), Format::Bash);
+        assert_eq!(detect_format("plain\n", false, true), Format::Zsh);
+        // A .bash_history is Zsh only when it starts that way.
+        let detect = |text| detect_format(text, true, true);
+        assert_eq!(detect("plain\n: 100:0;ls\n"), Format::Bash);
+        assert_eq!(detect(": 100:0;ls\nplain\n"), Format::Zsh);
     }
 
     // "plain" precedes the first timestamp and stands alone; the two lines
