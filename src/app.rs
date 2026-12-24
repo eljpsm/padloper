@@ -4,12 +4,13 @@
 //! here, prefixed once, so the modules below never write to stderr and never
 //! decide an exit code.
 
-use std::io::Write;
+use std::ffi::OsStr;
+use std::io::{Read, Write};
 use std::process::ExitCode;
 
 use crate::cli::{Cli, Command};
 use crate::timefmt::{relative_time, unix_now};
-use crate::{db, import, tui};
+use crate::{db, entries, import, tui};
 
 /// Run a parsed command line and report how it went. The only exit code
 /// other than success and failure comes from `search`.
@@ -33,6 +34,7 @@ fn execute(command: Command) -> anyhow::Result<ExitCode> {
         Command::Search { query } => search(&query.join(" ")),
         Command::List => success(list()),
         Command::Import => success(import()),
+        Command::AddHistory { exit, max, cwd } => success(add_history(exit, max, &cwd)),
     }
 }
 
@@ -57,6 +59,32 @@ fn add(exit: i32, cmd: &str) -> anyhow::Result<()> {
         ts: unix_now(),
         session,
     })
+}
+
+/// Record every command bash ran since its last prompt. They share the last
+/// one's exit status, the only one the hook sees, and the directory the first
+/// one started in.
+fn add_history(exit: i32, max: usize, cwd: &OsStr) -> anyhow::Result<()> {
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input)?;
+    let cmds = entries::new_commands(&input, max);
+    if cmds.is_empty() {
+        return Ok(());
+    }
+    let db = db::open()?;
+    // Go back to where the commands started, so the picker and the recorder
+    // name the directory the same way. It can be gone by now.
+    let _ = std::env::set_current_dir(cwd);
+    let cwd = current_dir_string();
+    let session = std::env::var("PADLOPER_SESSION").ok();
+    let ts = unix_now();
+    db.observe_each(cmds.into_iter().map(|cmd| db::Observation {
+        cmd,
+        cwd: cwd.clone(),
+        exit: Some(exit.into()),
+        ts,
+        session: session.clone(),
+    }))
 }
 
 /// Load history, run the picker, and hand the outcome to the shell widget.

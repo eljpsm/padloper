@@ -12,8 +12,8 @@
 //! `app::emit_search`.
 //!
 //! These strings only ever get eval'd, so a syntax error surfaces as a
-//! broken interactive shell. The tests at the bottom are the only automated
-//! check that each one still says what it must.
+//! broken interactive shell. The tests at the bottom check the text. The ones
+//! in `tests/` run it in real shells.
 
 use clap::ValueEnum;
 
@@ -36,9 +36,13 @@ impl Shell {
     }
 }
 
-// Recording keys off the history entry number, not the command text, so a
-// repeated command still refreshes its timestamp while an empty prompt Enter
-// records nothing.
+// The hook compares the newest history entry, number and text, with the one it
+// saw last. An empty Enter leaves it unchanged. So does an immediate repeat
+// under HISTCONTROL=ignoredups, so that repeat is not recorded.
+//
+// A paste runs many commands before one prompt, so the hook hands padloper a
+// stretch of history and `crate::entries` picks out what is new. One process
+// records them all, however long the paste was.
 // Prompt and editor contracts:
 // https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html
 // https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html
@@ -46,22 +50,53 @@ const BASH_INIT: &str = r#"if [ -z "${PADLOPER_SESSION:-}" ]; then
     export PADLOPER_SESSION=$(printf '%04x%04x%04x%04x' $RANDOM $RANDOM $RANDOM $RANDOM)
 fi
 
-# Skip whatever the history file already held when the shell started.
-read -r __padloper_last _ <<< "$(HISTTIMEFORMAT='' builtin history 1)"
-
 __padloper_record() {
-    local exit=$?
-    local entry num cmd
-    entry=$(HISTTIMEFORMAT='' builtin history 1) || return $exit
-    read -r num _ <<< "$entry"
-    if [ -z "$num" ] || [ "$num" = "$__padloper_last" ]; then
+    local exit=$? cwd=${__padloper_cwd:-$PWD} last=${__padloper_last-}
+    local entry num old count ran='\#'
+    # History can grow by more than what ran, as in `history -r`, or change
+    # when an entry is edited. So bash's own count of the commands it ran caps
+    # how many entries count as new.
+    case $BASH_VERSION in
+        # These cannot read the count, so only the newest entry is recorded.
+        [1-3].* | 4.[0-3].*) ran=0 ;;
+        *) ran=${ran@P} ;;
+    esac
+    # With PS0 set, bash 5.3 counts one less from the second prompt on.
+    [ -z "${PS0+x}" ] || [ -z "${__padloper_last+x}" ] || ran=$((ran + 1))
+    local max=$((ran - ${__padloper_ran:-ran}))
+    __padloper_cwd=$PWD __padloper_ran=$ran
+    # Under `set -a` a nested shell would inherit these and skip its own start.
+    export -n __padloper_cwd __padloper_ran
+    # The \036 marks where each command starts.
+    entry=$(HISTTIMEFORMAT=$'\036' builtin history 1) || return $exit
+    # Bash loads the history file after .bashrc, so the first prompt is the
+    # first place to see what the file held.
+    if [ -z "${__padloper_last+x}" ]; then
+        __padloper_last=$entry
+        export -n __padloper_last
         return $exit
     fi
-    __padloper_last=$num
-    cmd=$(sed '1s/^ *[0-9]* *//' <<< "$entry")
+    IFS=' ' read -r num _ <<< "$entry"
+    IFS=' *' read -r old _ <<< "$last"
+    # A star marks an entry that was edited but not run.
+    if [ "$entry" = "$last" ] || [ "${num%\*}" != "$num" ]; then
+        return $exit
+    fi
+    __padloper_last=$entry
+    export -n __padloper_last
+    # History is empty right after `history -c`.
+    if [ -z "$num" ]; then
+        return $exit
+    fi
+    # The spare 100 find the last entry again when erasedups moved it.
+    count=$((num - ${old:-0}))
+    count=$(((count > 0 ? count : 0) + 100))
     # Errors are swallowed and the status is passed through untouched. A
     # broken db must not print at every prompt or change what $? reports.
-    padloper add --exit "$exit" -- "$cmd" 2>/dev/null
+    {
+        printf '%s\n' "$last"
+        HISTTIMEFORMAT=$'\036' builtin history "$count"
+    } 2>/dev/null | padloper add-history --max "$max" --exit "$exit" --cwd "$cwd" 2>/dev/null
     return $exit
 }
 PROMPT_COMMAND="__padloper_record${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
@@ -71,10 +106,10 @@ PROMPT_COMMAND="__padloper_record${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 __padloper_noop() { :; }
 
 __padloper_search() {
-    local out action
+    local out action=0
     bind -x '"\C-x\C-p": __padloper_noop'
-    out=$(padloper search -- "$READLINE_LINE")
-    action=$?
+    # The || keeps `set -e` from ending the shell on a cancel.
+    out=$(padloper search -- "$READLINE_LINE") || action=$?
     case $action in
         0)
             if [ -n "$out" ]; then
@@ -193,9 +228,8 @@ bind \cr __padloper_search
 bind up __padloper_search
 "#;
 
-// Nothing here can run a shell, so these assert on the text. They catch a
-// snippet that lost a binding or drifted from the others, not one that no
-// longer parses.
+// These assert on the text. They catch a snippet that lost a binding or
+// drifted from the others.
 #[cfg(test)]
 mod tests {
     use super::*;

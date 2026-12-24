@@ -45,6 +45,21 @@ pub enum Command {
     List,
     /// Import from Atuin, $HISTFILE, or the current shell's history.
     Import,
+    /// Record the new entries in a stretch of bash history read from stdin.
+    // Called by the bash hook. `crate::entries` describes the input.
+    #[command(hide = true)]
+    AddHistory {
+        /// Exit status of the last command.
+        #[arg(long, allow_negative_numbers = true)]
+        exit: i32,
+        /// How many commands ran. The newest entry counts even at 0, because
+        /// bash does not count a line with a syntax error.
+        #[arg(long)]
+        max: usize,
+        /// Directory the commands were run from.
+        #[arg(long)]
+        cwd: std::ffi::OsString,
+    },
 }
 
 // These cover the argument shapes the shell snippets produce. A parsing

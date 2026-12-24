@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod db;
+mod entries;
 mod import;
 mod search;
 mod shell;
