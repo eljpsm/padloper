@@ -53,22 +53,34 @@ fi
 __padloper_record() {
     local exit=$? cwd=${__padloper_cwd:-$PWD} last=${__padloper_last-}
     local entry num old count ran='\#'
+    # The \036 marks where each command starts.
+    entry=$(HISTTIMEFORMAT=$'\036' builtin history 1) || return $exit
     # History can grow by more than what ran, as in `history -r`, or change
     # when an entry is edited. So bash's own count of the commands it ran caps
     # how many entries count as new.
     case $BASH_VERSION in
         # These cannot read the count, so only the newest entry is recorded.
         [1-3].* | 4.[0-3].*) ran=0 ;;
-        *) ran=${ran@P} ;;
+        4.* | 5.[0-2].*) ran=${ran@P} ;;
+        *)
+            ran=${ran@P}
+            # With PS0 set, bash counts one less once the first prompt is
+            # drawn. PROMPT_COMMAND can hold this hook twice, so a run that
+            # finds nothing changed is still before that prompt.
+            if [ "$ran $entry" = "${__padloper_first-$ran $entry}" ]; then
+                __padloper_first="$ran $entry"
+            else
+                __padloper_first=
+                [ -z "${PS0+x}" ] || ran=$((ran + 1))
+            fi
+            ;;
     esac
-    # With PS0 set, bash 5.3 counts one less from the second prompt on.
-    [ -z "${PS0+x}" ] || [ -z "${__padloper_last+x}" ] || ran=$((ran + 1))
     local max=$((ran - ${__padloper_ran:-ran}))
+    # The count drops by one when PS0 is unset. The newest entry still ran.
+    [ "$max" -ge 0 ] || max=0
     __padloper_cwd=$PWD __padloper_ran=$ran
     # Under `set -a` a nested shell would inherit these and skip its own start.
-    export -n __padloper_cwd __padloper_ran
-    # The \036 marks where each command starts.
-    entry=$(HISTTIMEFORMAT=$'\036' builtin history 1) || return $exit
+    export -n __padloper_cwd __padloper_ran __padloper_first
     # Bash loads the history file after .bashrc, so the first prompt is the
     # first place to see what the file held.
     if [ -z "${__padloper_last+x}" ]; then

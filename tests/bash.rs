@@ -322,3 +322,102 @@ fn an_old_bash_records_the_newest_command() {
     bash.paste("true b\ntrue c");
     assert_eq!(home.commands(), ["true a", "true c"]);
 }
+
+// PROMPT_COMMAND can hold the hook twice: when .bashrc is read twice, when the
+// variable is exported, or when a prompt tool runs the old value itself.
+#[test]
+fn a_hook_that_runs_twice_loses_nothing() {
+    let init = "eval \"$(padloper init bash)\"";
+    for wrap in [
+        "",
+        "PROMPT_COMMAND=\"history -a; $PROMPT_COMMAND\"",
+        "PROMPT_COMMAND=(true \"$PROMPT_COMMAND\")",
+        "inner=$PROMPT_COMMAND; run_inner() { eval \"$inner\"; }; PROMPT_COMMAND=run_inner",
+    ] {
+        for ps0 in ["", "PS0=", "PROMPT_COMMAND+='; PS0=x'"] {
+            let rc = format!("{ps0}\n{init}\n{wrap}");
+            for (line, expected) in [
+                ("true a\ntrue b\ntrue c", vec!["true a", "true b", "true c"]),
+                ("true a )", vec!["true a )"]),
+            ] {
+                let home = Home::new();
+                let Some(mut bash) = home.open("bash", &rc) else {
+                    return;
+                };
+                bash.paste(line);
+                assert_eq!(home.commands(), expected, "{rc}");
+                bash.run("mkdir sub; cd sub; (exit 7)");
+                let last = home.rows().pop().unwrap();
+                assert_eq!((last.exit, last.cwd.as_str()), (7, ""), "{rc}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nested_bash_with_an_inherited_hook_sees_the_exit_status() {
+    let home = Home::new();
+    let rc = "PS0=; PROMPT_COMMAND=\"history -a; ${outer-$PROMPT_COMMAND}\"";
+    let Some(mut bash) = home.open("bash", rc) else {
+        return;
+    };
+    // The .bashrc of the tests sets PROMPT_COMMAND, so pass it on by hand.
+    bash.run("export outer=$PROMPT_COMMAND; mkdir sub");
+    bash.send("bash -i\r");
+    bash.wait("<1>");
+    bash.send("\x1b[200~cd sub\ntrue a\n(exit 7)\x1b[201~\r");
+    bash.wait("<2>");
+    bash.send("(exit 8)\r");
+    bash.wait("<3>");
+    assert_eq!(
+        home.rows()[1..],
+        [
+            row("cd sub", 7, ""),
+            row("true a", 7, ""),
+            row("(exit 7)", 7, ""),
+            row("(exit 8)", 8, "sub"),
+        ]
+    );
+}
+
+#[test]
+fn a_command_is_recorded_when_ps0_changes() {
+    let home = Home::new();
+    let Some(mut bash) = home.open("bash", "") else {
+        return;
+    };
+    for line in ["PS0=x", "unset PS0", "true a", "PS0=", "true b )"] {
+        bash.run(line);
+        assert_eq!(home.commands().last().unwrap(), line);
+    }
+}
+
+// Bash before 5.3 counts the same with and without PS0.
+#[test]
+fn a_first_history_r_records_one_entry_with_ps0() {
+    let home = Home::new();
+    home.write("histfile", "true x\ntrue y\ntrue z\n");
+    let Some(mut bash) = home.open("bash", "PS0=") else {
+        return;
+    };
+    bash.run("history -r");
+    assert_eq!(home.commands(), ["true z"]);
+}
+
+#[test]
+fn an_edited_entry_is_not_recorded_and_hides_nothing() {
+    let home = Home::new();
+    let Some(mut bash) = home.open("bash", "") else {
+        return;
+    };
+    for line in ["true a", "true b", "true a"] {
+        bash.run(line);
+    }
+    // Edit the entry above, then go back down and leave it.
+    bash.send("\x10 edited\x0e");
+    bash.run("# note");
+    assert_eq!(home.commands(), ["true b", "true a", "# note"]);
+    bash.send("\x10 edited\x0e");
+    bash.paste("true c\ntrue d\ntrue e");
+    assert_eq!(home.commands()[3..], ["true c", "true d", "true e"]);
+}
