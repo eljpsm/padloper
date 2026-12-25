@@ -8,10 +8,10 @@ A minimalist sqlite-backed shell-history recorder and searcher. A tiny
 
 ```bash
 # Straight from GitHub:
-cargo install --git https://github.com/eljpsm/padloper
+cargo install --locked --git https://github.com/eljpsm/padloper
 
 # With Nix:
-nix run github:eljpsm/padloper
+nix profile add github:eljpsm/padloper
 
 # From a clone (installs to ~/.cargo/bin):
 make install
